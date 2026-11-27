@@ -84,7 +84,7 @@ static uint8_t target[4] = {192, 168, 1, 1};
 static bool storageReady, staticMode, editingStatic, running;
 static bool replaceDigits = true;
 static uint8_t selectedOctet;
-static lv_obj_t *statusLine, *fieldLabel, *message, *octetButtons[4];
+static lv_obj_t *statusLine, *linkLine, *fieldLabel, *message, *octetButtons[4], *swipeHint;
 static lv_obj_t *presets, *digits, *results, *lastResult, *counts, *elapsed;
 static lv_obj_t *addressPanel, *arpPanel, *arpProgress, *arpList, *arpIps, *arpMacs;
 static lv_obj_t *portPanel, *portHost, *portMac, *portLabels[servicePortCount];
@@ -132,8 +132,10 @@ static uint8_t *editedValue() {
 }
 
 static void refreshEditor() {
-  static const char *names[] = {"BOARD IP", "MASK", "GW", "PING TARGET"};
+  static const char *names[] = {"", "MASK", "GW", "PING TARGET"};
   setLabel(fieldLabel, names[field]);
+  if (field != PingTarget && editingStatic) lv_obj_clear_flag(swipeHint, LV_OBJ_FLAG_HIDDEN);
+  else lv_obj_add_flag(swipeHint, LV_OBJ_FLAG_HIDDEN);
   const auto &net = networkState();
   const bool viewingDhcp = field == BoardIP && !editingStatic;
   const uint8_t *value = viewingDhcp ? net.address.ip : editedValue();
@@ -405,15 +407,24 @@ static void createEditor() {
   lv_obj_t *screen = lv_scr_act();
   lv_obj_clear_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_set_style_bg_color(screen, lv_color_hex(background), 0);
-  statusLine = makeLabel(screen, "", 4, 1, &lv_font_montserrat_12);
-  fieldLabel = makeLabel(screen, "", 6, 17, &lv_font_montserrat_12, 0xB5C6D6);
-  message = makeLabel(screen, "", 128, 17, &lv_font_montserrat_12, 0xF2C775);
+  linkLine = makeLabel(screen, "", 4, 0, &lv_font_montserrat_14);
+  statusLine = makeLabel(screen, "", 4, 16, &lv_font_montserrat_14, 0xB5C6D6);
+  fieldLabel = makeLabel(screen, "", 0, 0, &lv_font_montserrat_14, 0xB5C6D6);
+  lv_obj_align(fieldLabel, LV_ALIGN_TOP_RIGHT, -5, 0);
+  message = makeLabel(screen, "", 4, 16, &lv_font_montserrat_14, 0xF2C775);
   lv_obj_t *address = addressPanel = lv_obj_create(screen);
   lv_obj_remove_style_all(address);
   lv_obj_clear_flag(address, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_GESTURE_BUBBLE);
   lv_obj_set_pos(address, 0, 32);
   lv_obj_set_size(address, 320, 37);
   lv_obj_add_event_cb(address, swipeAddress, LV_EVENT_GESTURE, nullptr);
+  swipeHint = lv_obj_create(address);
+  lv_obj_remove_style_all(swipeHint);
+  lv_obj_clear_flag(swipeHint, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_pos(swipeHint, 316, 5);
+  lv_obj_set_size(swipeHint, 3, 27);
+  lv_obj_set_style_bg_color(swipeHint, lv_color_hex(0xFFA545), 0);
+  lv_obj_set_style_bg_opa(swipeHint, LV_OPA_COVER, 0);
   for (uint8_t i = 0; i < 4; ++i) {
     octetButtons[i] = makeButton(address, "", 3 + 80 * i, 0, 69, 37, selectOctet,
                                   reinterpret_cast<void *>(static_cast<uintptr_t>(i)),
@@ -440,15 +451,15 @@ static void createEditor() {
   arpPanel = lv_obj_create(screen);
   lv_obj_remove_style_all(arpPanel);
   lv_obj_clear_flag(arpPanel, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_set_pos(arpPanel, 0, 17);
-  lv_obj_set_size(arpPanel, 320, 187);
+  lv_obj_set_pos(arpPanel, 0, 34);
+  lv_obj_set_size(arpPanel, 320, 170);
   arpProgress = makeLabel(arpPanel, "", 6, 0, &lv_font_montserrat_14);
   makeLabel(arpPanel, "IP", 8, 25, &lv_font_montserrat_12, 0xB5C6D6);
   makeLabel(arpPanel, "MAC", 134, 25, &lv_font_montserrat_12, 0xB5C6D6);
   arpList = lv_obj_create(arpPanel);
   lv_obj_remove_style_all(arpList);
   lv_obj_set_pos(arpList, 0, 43);
-  lv_obj_set_size(arpList, 320, 144);
+  lv_obj_set_size(arpList, 320, 127);
   lv_obj_set_scroll_dir(arpList, LV_DIR_VER);
   lv_obj_set_scrollbar_mode(arpList, LV_SCROLLBAR_MODE_AUTO);
   arpIps = makeLabel(arpList, "", 8, 0, &lv_font_montserrat_14);
@@ -461,14 +472,14 @@ static void createEditor() {
   portPanel = lv_obj_create(screen);
   lv_obj_remove_style_all(portPanel);
   lv_obj_clear_flag(portPanel, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_set_pos(portPanel, 0, 18);
-  lv_obj_set_size(portPanel, 320, 186);
+  lv_obj_set_pos(portPanel, 0, 34);
+  lv_obj_set_size(portPanel, 320, 170);
   portHost = makeLabel(portPanel, "", 8, 0, &lv_font_montserrat_28);
   portMac = makeLabel(portPanel, "", 8, 34, &lv_font_montserrat_12, 0xB5C6D6);
   static const char *services[] = {"WEB", "WEB", "SSH", "RDP", "Samba"};
   static_assert(sizeof(services) / sizeof(services[0]) == servicePortCount);
   for (uint8_t i = 0; i < servicePortCount; ++i) {
-    const int y = 55 + 25 * i;
+    const int y = 53 + 22 * i;
     makeLabel(portPanel, services[i], 8, y, &lv_font_montserrat_14);
     lv_label_set_text_fmt(makeLabel(portPanel, "", 118, y, &lv_font_montserrat_14),
                           "%u", servicePorts[i]);
@@ -498,13 +509,17 @@ static void refreshScreen() {
   const char *link = !net.link ? "DOWN" : net.speed100
           ? (net.fullDuplex ? "UP 100M Full" : "UP 100M Half")
           : (net.fullDuplex ? "UP 10M Full" : "UP 10M Half");
-  snprintf(line, sizeof(line), "M %u.%u.%u.%u  GW %u.%u.%u.%u  Link %s",
-           m[0], m[1], m[2], m[3], g[0], g[1], g[2], g[3], link);
+  snprintf(line, sizeof(line), "Link %s", link);
+  setLabel(linkLine, line);
+  snprintf(line, sizeof(line), "Mask %u.%u.%u.%u   GW %u.%u.%u.%u",
+           m[0], m[1], m[2], m[3], g[0], g[1], g[2], g[3]);
   setLabel(statusLine, line);
   if (field == BoardIP && !editingStatic) {
     refreshEditor();
     setLabel(message, net.status);
   }
+  if (!viewingArp && lv_label_get_text(message)[0]) lv_obj_add_flag(statusLine, LV_OBJ_FLAG_HIDDEN);
+  else lv_obj_clear_flag(statusLine, LV_OBJ_FLAG_HIDDEN);
   setLabel(lv_obj_get_child(footer[1], 0), viewingPorts ? "BACK" : running || viewingArp
            ? "CANCEL" : field == PingTarget ? "START" : "APPLY");
   setLabel(lv_obj_get_child(footer[2], 0), field == PingTarget ? "ARP" : "DHCP");

@@ -33,7 +33,7 @@ arduino-cli compile --fqbn esp32:esp32:esp32c5:CDCOnBoot=cdc --libraries PATH_TO
 - Select **PING**, enter a target, and tap **START**. **CANCEL** stops the test and keeps the target.
 - From **PING**, tap **ARP** while ping is stopped to discover devices on the local subnet. Scroll the results to see IP and MAC addresses. **CANCEL** returns to the ping editor.
 - Tap a device in the ARP list to check TCP ports 80 and 443 (WEB), 22 (SSH), 3389 (RDP), and 445 (Samba). Selecting a device stops any active ARP scan and keeps its results. **BACK** returns to the list.
-- The link indicator shows the connection state, negotiated speed (10 or 100 Mb/s), and duplex mode.
+- The top two lines show link state, negotiated speed (10 or 100 Mb/s), duplex mode, mask, and gateway. The orange bar beside the static address marks the swipe area for IP, mask, and gateway editing.
 
 ## Attribution
 
