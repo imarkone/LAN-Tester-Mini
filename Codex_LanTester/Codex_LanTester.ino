@@ -8,6 +8,7 @@
 
 #include "NetworkProbe.h"
 #include "Management.h"
+#include "TouchSound.h"
 #include "Board_IO.h"
 #include "Display_ST7789.h"
 #include "Touch_CST3530.h"
@@ -94,11 +95,13 @@ static size_t arpIpUsed, arpMacUsed;
 static uint16_t arpShown;
 static bool viewingArp, viewingPorts;
 static lv_obj_t *footer[4];
-static lv_obj_t *footerStrip, *diagnosticsPage, *settingsPage, *settingsButton;
+static lv_obj_t *footerStrip, *diagnosticsPage, *settingsPage, *settingsButton, *settingsTabs[5];
 static lv_obj_t *managementPanel, *managementTitle, *managementText;
 static lv_obj_t *vlanModeButton, *vlanIdInput, *vlanKeyboard, *vlanApplyButton;
 static uint16_t savedVlan;
-static bool draftTagged;
+static uint16_t draftVlan;
+static bool draftTagged, replaceVlanDigits;
+static constexpr uint32_t accent = 0xFFA545;
 static float batteryVoltage = NAN, ambientTemperature = NAN;
 static uint8_t managementView;
 static bool managementStarted;
@@ -118,6 +121,8 @@ static lv_obj_t *makeLabel(lv_obj_t *parent, const char *text, int x, int y,
   return obj;
 }
 
+static void buttonClickSound(lv_event_t *) { requestTouchClick(); }
+
 static lv_obj_t *makeButton(lv_obj_t *parent, const char *text, int x, int y, int w, int h,
                             lv_event_cb_t callback, void *data, const lv_font_t *font) {
   lv_obj_t *obj = lv_btn_create(parent);
@@ -125,6 +130,7 @@ static lv_obj_t *makeButton(lv_obj_t *parent, const char *text, int x, int y, in
   lv_obj_set_size(obj, w, h);
   lv_obj_set_style_bg_color(obj, lv_color_hex(control), 0);
   lv_obj_set_style_shadow_width(obj, 0, 0);
+  lv_obj_add_event_cb(obj, buttonClickSound, LV_EVENT_CLICKED, nullptr);
   lv_obj_add_event_cb(obj, callback, LV_EVENT_CLICKED, data);
   lv_obj_center(makeLabel(obj, text, 0, 0, font));
   return obj;
@@ -232,12 +238,14 @@ static void editOctet(lv_event_t *event) {
     const int candidate = preset || replaceDigits ? number : octet * 10 + number;
     if (candidate > 255) {
       setLabel(message, "0-255 only");
+      requestTouchError();
       return;
     }
     octet = candidate;
     replaceDigits = preset;
   }
   setLabel(message, "");
+  requestTouchClick();
   refreshEditor();
 }
 
@@ -317,38 +325,50 @@ static void managementClick(lv_event_t *event) {
   setLabel(managementText, "");
   if (action == 4) {
     draftTagged = savedVlan != 0;
-    char number[5];
-    snprintf(number, sizeof(number), "%u", savedVlan ? savedVlan : 1);
-    lv_textarea_set_text(vlanIdInput, number);
-    lv_obj_add_flag(vlanKeyboard, LV_OBJ_FLAG_HIDDEN);
+    draftVlan = savedVlan ? savedVlan : 1;
+    replaceVlanDigits = true;
   }
   lv_obj_move_foreground(managementPanel);
   lv_obj_clear_flag(managementPanel, LV_OBJ_FLAG_HIDDEN);
 }
 
-static void editVlanId(lv_event_t *) {
-  lv_obj_clear_flag(vlanKeyboard, LV_OBJ_FLAG_HIDDEN);
-}
-
-static void hideVlanKeyboard(lv_event_t *) {
-  lv_obj_add_flag(vlanKeyboard, LV_OBJ_FLAG_HIDDEN);
+static void editVlanId(lv_event_t *event) {
+  if (!draftTagged) return;
+  lv_obj_t *matrix = lv_event_get_target(event);
+  const char *key = lv_btnmatrix_get_btn_text(matrix, lv_btnmatrix_get_selected_btn(matrix));
+  if (!key) return;
+  if (!strcmp(key, "DEL")) {
+    draftVlan /= 10;
+  } else {
+    const unsigned candidate = (replaceVlanDigits ? 0 : draftVlan * 10U) + (*key - '0');
+    if (candidate > 4094) {
+      setLabel(managementText, "VLAN ID must be 1-4094");
+      requestTouchError();
+      return;
+    }
+    draftVlan = candidate;
+  }
+  replaceVlanDigits = false;
+  setLabel(managementText, "VLAN ID 1-4094");
+  requestTouchClick();
 }
 
 static void toggleVlan(lv_event_t *) {
   draftTagged = !draftTagged;
   setLabel(managementText, "VLAN ID 1-4094");
-  lv_obj_add_flag(vlanKeyboard, LV_OBJ_FLAG_HIDDEN);
+  replaceVlanDigits = true;
 }
 
 static void applyVlan(lv_event_t *) {
-  const char *text = lv_textarea_get_text(vlanIdInput);
-  const long vlan = draftTagged ? strtol(text, nullptr, 10) : 0;
-  if (draftTagged && (vlan < 1 || vlan > 4094)) {
+  const uint16_t vlan = draftTagged ? draftVlan : 0;
+  if (draftTagged && !vlan) {
     setLabel(managementText, "VLAN ID must be 1-4094");
+    requestTouchError();
     return;
   }
   if (!saveConfig(saved, staticMode, vlan)) {
     setLabel(managementText, "Save failed");
+    requestTouchError();
     return;
   }
   savedVlan = vlan;
@@ -373,8 +393,10 @@ static void selectArpHost(lv_event_t *) {
   const auto &entry = arpEntry(index);
   if (!startPortTest(entry.ip)) {
     setLabel(arpProgress, "TCP test unavailable");
+    requestTouchError();
     return;
   }
+  requestTouchClick();
   const auto &ip = entry.ip;
   const auto &mac = entry.mac;
   lv_label_set_text_fmt(portHost, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
@@ -434,6 +456,7 @@ static void footerClick(lv_event_t *event) {
   } else if (field == PingTarget) {
     if (!target[0] || target[0] == 127 || target[0] >= 224) {
       setLabel(message, "Invalid target");
+      requestTouchError();
       return;
     }
     if (!startPing(target)) {
@@ -449,6 +472,7 @@ static void footerClick(lv_event_t *event) {
     }
     if (const char *error = validateStatic(draft)) {
       setLabel(message, error);
+      requestTouchError();
       return;
     }
     if (!saveConfig(draft, true, savedVlan)) {
@@ -462,7 +486,8 @@ static void footerClick(lv_event_t *event) {
   }
 }
 
-static lv_obj_t *makeKeypad(lv_obj_t *screen, const char **keys, int y, int height) {
+static lv_obj_t *makeKeypad(lv_obj_t *screen, const char **keys, int y, int height,
+                           lv_event_cb_t callback) {
   lv_obj_t *obj = lv_btnmatrix_create(screen);
   lv_btnmatrix_set_map(obj, keys);
   lv_btnmatrix_set_btn_ctrl_all(obj, LV_BTNMATRIX_CTRL_CLICK_TRIG | LV_BTNMATRIX_CTRL_NO_REPEAT);
@@ -474,7 +499,7 @@ static lv_obj_t *makeKeypad(lv_obj_t *screen, const char **keys, int y, int heig
   lv_obj_set_style_pad_gap(obj, 2, LV_PART_MAIN);
   lv_obj_set_style_bg_color(obj, lv_color_hex(control), LV_PART_ITEMS);
   lv_obj_set_style_text_color(obj, lv_color_hex(0xF1F5F9), LV_PART_ITEMS);
-  lv_obj_add_event_cb(obj, editOctet, LV_EVENT_VALUE_CHANGED, nullptr);
+  lv_obj_add_event_cb(obj, callback, LV_EVENT_VALUE_CHANGED, nullptr);
   return obj;
 }
 
@@ -532,8 +557,8 @@ static void createEditor() {
   static const char *quick[] = {"192", "168", "255", "10", "1", "0", ""};
   static const char *keys[] = {"1", "2", "3", "\n", "4", "5", "6", "\n",
                                "7", "8", "9", "\n", "DEL", "0", "NEXT", ""};
-  presets = makeKeypad(screen, quick, 71, 25);
-  digits = makeKeypad(screen, keys, 98, 106);
+  presets = makeKeypad(screen, quick, 71, 25, editOctet);
+  digits = makeKeypad(screen, keys, 98, 106, editOctet);
 
   results = lv_obj_create(screen);
   lv_obj_remove_style_all(results);
@@ -611,8 +636,8 @@ static void createEditor() {
   }
   static const char *settingsNames[] = {"BACK", "WI-FI", "WEB", "INFO", "VLAN"};
   for (uintptr_t i = 0; i < 5; ++i) {
-    makeButton(settingsPage, settingsNames[i], 5 + i * 63, 0, 61, 33,
-               managementClick, reinterpret_cast<void *>(i), &lv_font_montserrat_14);
+    settingsTabs[i] = makeButton(settingsPage, settingsNames[i], 5 + i * 63, 0, 61, 33,
+                                 managementClick, reinterpret_cast<void *>(i), &lv_font_montserrat_14);
   }
   for (auto *page : {diagnosticsPage, settingsPage}) {
     lv_obj_t *mark = lv_obj_create(page);
@@ -636,24 +661,16 @@ static void createEditor() {
   lv_obj_set_style_text_line_space(managementText, 4, 0);
   settingsButton = makeButton(managementPanel, "START SETUP AP", 8, 132, 210, 37,
                               hotspotClick, nullptr, &lv_font_montserrat_14);
-  vlanModeButton = makeButton(managementPanel, "Untagged", 8, 70, 138, 37,
+  vlanModeButton = makeButton(managementPanel, "Untagged", 4, 27, 110, 32,
                                toggleVlan, nullptr, &lv_font_montserrat_14);
-  vlanIdInput = lv_textarea_create(managementPanel);
-  lv_obj_set_pos(vlanIdInput, 154, 70);
-  lv_obj_set_size(vlanIdInput, 158, 37);
-  lv_textarea_set_one_line(vlanIdInput, true);
-  lv_textarea_set_accepted_chars(vlanIdInput, "0123456789");
-  lv_textarea_set_max_length(vlanIdInput, 4);
-  lv_obj_add_event_cb(vlanIdInput, editVlanId, LV_EVENT_CLICKED, nullptr);
-  vlanApplyButton = makeButton(managementPanel, "APPLY", 8, 128, 138, 37,
+  vlanIdInput = makeLabel(managementPanel, "1", 126, 26, &lv_font_montserrat_28);
+  lv_obj_set_width(vlanIdInput, 85);
+  lv_obj_set_style_text_align(vlanIdInput, LV_TEXT_ALIGN_CENTER, 0);
+  vlanApplyButton = makeButton(managementPanel, "APPLY", 218, 27, 98, 32,
                                 applyVlan, nullptr, &lv_font_montserrat_14);
-  vlanKeyboard = lv_keyboard_create(managementPanel);
-  lv_obj_set_pos(vlanKeyboard, 0, 66);
-  lv_obj_set_size(vlanKeyboard, 320, 107);
-  lv_keyboard_set_mode(vlanKeyboard, LV_KEYBOARD_MODE_NUMBER);
-  lv_keyboard_set_textarea(vlanKeyboard, vlanIdInput);
-  lv_obj_add_event_cb(vlanKeyboard, hideVlanKeyboard, LV_EVENT_READY, nullptr);
-  lv_obj_add_event_cb(vlanKeyboard, hideVlanKeyboard, LV_EVENT_CANCEL, nullptr);
+  static const char *vlanKeys[] = {"1", "2", "3", "\n", "4", "5", "6", "\n",
+                                  "7", "8", "9", "\n", "DEL", "0", ""};
+  vlanKeyboard = makeKeypad(managementPanel, vlanKeys, 62, 110, editVlanId);
   lv_obj_add_flag(vlanKeyboard, LV_OBJ_FLAG_HIDDEN);
   lv_obj_add_flag(managementPanel, LV_OBJ_FLAG_HIDDEN);
   lv_obj_update_layout(screen);
@@ -699,7 +716,7 @@ static void refreshManagement() {
   if (!managementView) return;
   ManagementState state{};
   if (managementStarted) managementState(state);
-  static const char *titles[] = {"", "WI-FI", "WEB", "INFO", "VLAN"};
+  static const char *titles[] = {"", "WI-FI", "WEB", "INFO", ""};
   setLabel(managementTitle, titles[managementView]);
   for (auto *obj : {vlanModeButton, vlanIdInput, vlanApplyButton}) {
     if (managementView == 4) lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
@@ -708,11 +725,17 @@ static void refreshManagement() {
   if (managementView == 4) {
     lv_obj_add_flag(settingsButton, LV_OBJ_FLAG_HIDDEN);
     setLabel(lv_obj_get_child(vlanModeButton, 0), draftTagged ? "Tagged" : "Untagged");
-    if (draftTagged) lv_obj_clear_state(vlanIdInput, LV_STATE_DISABLED);
-    else lv_obj_add_state(vlanIdInput, LV_STATE_DISABLED);
+    lv_obj_set_y(managementText, 3);
+    char number[5];
+    snprintf(number, sizeof(number), "%u", draftVlan);
+    setLabel(vlanIdInput, draftTagged ? number : "-");
+    if (draftTagged) lv_obj_clear_state(vlanKeyboard, LV_STATE_DISABLED);
+    else lv_obj_add_state(vlanKeyboard, LV_STATE_DISABLED);
+    lv_obj_clear_flag(vlanKeyboard, LV_OBJ_FLAG_HIDDEN);
     if (!lv_label_get_text(managementText)[0]) setLabel(managementText, "VLAN ID 1-4094");
     return;
   }
+  lv_obj_set_y(managementText, 43);
   lv_obj_add_flag(vlanKeyboard, LV_OBJ_FLAG_HIDDEN);
   char text[240];
   if (managementView == 1) {
@@ -776,6 +799,16 @@ static void refreshScreen() {
   lv_obj_set_style_bg_color(footer[3], lv_color_hex(field == PingTarget ? selected : control), 0);
   lv_obj_set_style_bg_color(footer[2], lv_color_hex(viewingArp || (field != PingTarget && !staticMode) ? selected : control), 0);
   lv_obj_set_style_bg_color(footer[0], lv_color_hex(field != PingTarget && editingStatic ? selected : control), 0);
+  for (uint8_t i = 1; i < 5; ++i) {
+    lv_obj_set_style_text_color(lv_obj_get_child(settingsTabs[i], 0),
+                                lv_color_hex(managementView == i ? accent : 0xF1F5F9), 0);
+  }
+  lv_obj_set_style_text_color(lv_obj_get_child(footer[0], 0),
+                              lv_color_hex(!managementView && field != PingTarget ? accent : 0xF1F5F9), 0);
+  lv_obj_set_style_text_color(lv_obj_get_child(footer[2], 0),
+                              lv_color_hex(viewingArp ? accent : 0xF1F5F9), 0);
+  lv_obj_set_style_text_color(lv_obj_get_child(footer[3], 0),
+                              lv_color_hex(!managementView && field == PingTarget && !viewingArp ? accent : 0xF1F5F9), 0);
   if (running || viewingArp || viewingPorts) {
     lv_obj_clear_flag(footerStrip, LV_OBJ_FLAG_SCROLLABLE);
   } else {
@@ -893,6 +926,7 @@ static void serviceDisplay()
 
 void setup() {
   setupDisplay();
+  setupTouchSound();
   setupNetwork();
   applyNetwork(staticMode, saved, savedVlan);
   managementStarted = setupManagement();
@@ -932,5 +966,6 @@ void loop() {
     refreshed = millis();
   }
   serviceDisplay();
+  serviceTouchSound();
   delay(5);
 }

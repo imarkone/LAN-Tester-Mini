@@ -50,6 +50,12 @@ The **ARP / PING / INFO** page shows a snapshot of the results from the tester. 
 
 Open **VLAN** on the display, or **IP / VLAN** in the Wi-Fi web interface. Use **Untagged** on an access port. For a trunk port, select **Tagged** and enter an allowed 802.1Q VLAN ID from 1 to 4094. The tester uses one tagged VLAN at a time. The Wi-Fi management connection is separate from the test VLAN.
 
+On the display, the full-width keypad enters the VLAN ID directly. **DEL** removes a digit and **APPLY** commits the mode and ID. Orange text marks the active tab in the bottom row.
+
+When a compatible speaker is connected to the board's speaker socket, accepted taps play a short click. An out-of-range IPv4 octet or VLAN ID plays a descending two-note cue.
+
 ## Attribution
 
 The display and touch integration is adapted from the [Waveshare Arduino LVGL example](https://github.com/waveshareteam/ESP32-C5-Touch-LCD-2.8/tree/main/examples/arduino/examples/06_lvgl_demo). The project includes the upstream Apache 2.0 license. Waveshare board libraries and LVGL are obtained separately from the linked repository.
+
+The audio clock coefficients and codec power sequence follow the [Espressif ES8311 BSP](https://github.com/espressif/esp-bsp/tree/master/components/es8311).

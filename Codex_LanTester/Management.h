@@ -2,7 +2,7 @@
 #include "NetworkProbe.h"
 
 constexpr char webUsername[] = "foton";
-constexpr char firmwareVersion[] = "0.3.0";
+constexpr char firmwareVersion[] = "0.3.1";
 constexpr uint8_t accessPasswordLength = 13;
 
 struct ManagementState {
