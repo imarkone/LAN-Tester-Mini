@@ -87,10 +87,12 @@ static uint8_t selectedOctet;
 static lv_obj_t *statusLine, *fieldLabel, *message, *octetButtons[4];
 static lv_obj_t *presets, *digits, *results, *lastResult, *counts, *elapsed;
 static lv_obj_t *addressPanel, *arpPanel, *arpProgress, *arpList, *arpIps, *arpMacs;
+static lv_obj_t *portPanel, *portHost, *portMac, *portLabels[servicePortCount];
+static constexpr int arpLineSpace = 14;
 static char arpIpLines[arpCapacity * 16 + 1], arpMacLines[arpCapacity * 18 + 1];
 static size_t arpIpUsed, arpMacUsed;
 static uint16_t arpShown;
-static bool viewingArp;
+static bool viewingArp, viewingPorts;
 static lv_obj_t *footer[4];
 static constexpr uint32_t background = 0x101820, control = 0x25384B, selected = 0x235BA8;
 
@@ -264,8 +266,42 @@ static bool saveConfig(const NetworkConfig &config, bool useStatic) {
   return storageReady && preferences.putBytes("net", record, sizeof(record)) == sizeof(record);
 }
 
+static void selectArpHost(lv_event_t *) {
+  if (viewingPorts) return;
+  lv_point_t point;
+  lv_indev_get_point(lv_indev_get_act(), &point);
+  lv_area_t area;
+  lv_obj_get_coords(arpIps, &area);
+  const int offset = point.y - area.y1;
+  if (offset < 0) return;
+  const unsigned index = offset / (lv_font_montserrat_14.line_height + arpLineSpace);
+  if (index >= arpShown) return;
+  const auto &entry = arpEntry(index);
+  if (!startPortTest(entry.ip)) {
+    setLabel(arpProgress, "TCP test unavailable");
+    return;
+  }
+  const auto &ip = entry.ip;
+  const auto &mac = entry.mac;
+  lv_label_set_text_fmt(portHost, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+  lv_label_set_text_fmt(portMac, "%02X:%02X:%02X:%02X:%02X:%02X",
+                        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  viewingPorts = true;
+  lv_obj_add_flag(arpPanel, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_clear_flag(portPanel, LV_OBJ_FLAG_HIDDEN);
+}
+
 static void footerClick(lv_event_t *event) {
   const auto action = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+  if (viewingPorts) {
+    if (action == 1) {
+      stopPortTest();
+      viewingPorts = false;
+      lv_obj_add_flag(portPanel, LV_OBJ_FLAG_HIDDEN);
+      lv_obj_clear_flag(arpPanel, LV_OBJ_FLAG_HIDDEN);
+    }
+    return;
+  }
   if (viewingArp) {
     if (action == 1) {
       stopArp();
@@ -417,9 +453,28 @@ static void createEditor() {
   lv_obj_set_scrollbar_mode(arpList, LV_SCROLLBAR_MODE_AUTO);
   arpIps = makeLabel(arpList, "", 8, 0, &lv_font_montserrat_14);
   arpMacs = makeLabel(arpList, "", 134, 0, &lv_font_montserrat_14);
-  lv_obj_set_style_text_line_space(arpIps, 6, 0);
-  lv_obj_set_style_text_line_space(arpMacs, 6, 0);
+  lv_obj_set_style_text_line_space(arpIps, arpLineSpace, 0);
+  lv_obj_set_style_text_line_space(arpMacs, arpLineSpace, 0);
+  lv_obj_add_event_cb(arpList, selectArpHost, LV_EVENT_CLICKED, nullptr);
   lv_obj_add_flag(arpPanel, LV_OBJ_FLAG_HIDDEN);
+
+  portPanel = lv_obj_create(screen);
+  lv_obj_remove_style_all(portPanel);
+  lv_obj_clear_flag(portPanel, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_pos(portPanel, 0, 18);
+  lv_obj_set_size(portPanel, 320, 186);
+  portHost = makeLabel(portPanel, "", 8, 0, &lv_font_montserrat_28);
+  portMac = makeLabel(portPanel, "", 8, 34, &lv_font_montserrat_12, 0xB5C6D6);
+  static const char *services[] = {"WEB", "WEB", "SSH", "RDP", "Samba"};
+  static_assert(sizeof(services) / sizeof(services[0]) == servicePortCount);
+  for (uint8_t i = 0; i < servicePortCount; ++i) {
+    const int y = 55 + 25 * i;
+    makeLabel(portPanel, services[i], 8, y, &lv_font_montserrat_14);
+    lv_label_set_text_fmt(makeLabel(portPanel, "", 118, y, &lv_font_montserrat_14),
+                          "%u", servicePorts[i]);
+    portLabels[i] = makeLabel(portPanel, "", 205, y, &lv_font_montserrat_14);
+  }
+  lv_obj_add_flag(portPanel, LV_OBJ_FLAG_HIDDEN);
 
   static const char *captions[] = {"IP", "APPLY", "DHCP", "PING"};
   const int positions[] = {0, 66, 170, 246};
@@ -440,18 +495,29 @@ static void refreshScreen() {
   const auto &m = net.address.mask;
   const auto &g = net.address.gateway;
   char line[80];
-  snprintf(line, sizeof(line), "Mask %u.%u.%u.%u   GW %u.%u.%u.%u   Link %s",
-           m[0], m[1], m[2], m[3], g[0], g[1], g[2], g[3], net.link ? "UP" : "DOWN");
+  const char *link = !net.link ? "DOWN" : net.speed100
+          ? (net.fullDuplex ? "UP 100M Full" : "UP 100M Half")
+          : (net.fullDuplex ? "UP 10M Full" : "UP 10M Half");
+  snprintf(line, sizeof(line), "M %u.%u.%u.%u  GW %u.%u.%u.%u  Link %s",
+           m[0], m[1], m[2], m[3], g[0], g[1], g[2], g[3], link);
   setLabel(statusLine, line);
   if (field == BoardIP && !editingStatic) {
     refreshEditor();
     setLabel(message, net.status);
   }
-  setLabel(lv_obj_get_child(footer[1], 0), running || viewingArp ? "CANCEL" : field == PingTarget ? "START" : "APPLY");
+  setLabel(lv_obj_get_child(footer[1], 0), viewingPorts ? "BACK" : running || viewingArp
+           ? "CANCEL" : field == PingTarget ? "START" : "APPLY");
   setLabel(lv_obj_get_child(footer[2], 0), field == PingTarget ? "ARP" : "DHCP");
   lv_obj_set_style_bg_color(footer[3], lv_color_hex(field == PingTarget ? selected : control), 0);
   lv_obj_set_style_bg_color(footer[2], lv_color_hex(viewingArp || (field != PingTarget && !staticMode) ? selected : control), 0);
   lv_obj_set_style_bg_color(footer[0], lv_color_hex(field != PingTarget && editingStatic ? selected : control), 0);
+  if (viewingPorts) {
+    static const char *states[] = {"PENDING", "TESTING", "OPEN", "CLOSED", "TIMEOUT", "ERROR"};
+    for (uint8_t i = 0; i < servicePortCount; ++i) {
+      setLabel(portLabels[i], states[static_cast<uint8_t>(portResult(i))]);
+    }
+    return;
+  }
   if (viewingArp) {
     const auto &stats = arpStats();
     snprintf(line, sizeof(line), "%s  %lu/%lu   %u%s found", stats.status,

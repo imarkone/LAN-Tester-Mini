@@ -20,8 +20,9 @@ constexpr uint16_t SN_TX_WR = 0x0024, SN_RX_RSR = 0x0026, SN_RX_RD = 0x0028;
 constexpr uint16_t PACKET_CAPACITY = 576;
 uint8_t packet[PACKET_CAPACITY], mac[6];
 uint32_t xid;
-static NetworkState net = {{}, "No IP", false, false};
+static NetworkState net = {{}, "No IP", false, false, false, false};
 static ArpStats arp = {};
+static bool testingPorts;
 
 struct Reply {
   uint8_t type = 0;
@@ -276,6 +277,7 @@ void setupNetwork() {
 
 void applyNetwork(bool useStatic, const NetworkConfig &config) {
   stopArp();
+  stopPortTest();
   dhcpState = DhcpState::Idle;
   dhcpConfigured = false;
   if (read8(COMMON, 0x0039) != 0x04) {
@@ -378,7 +380,7 @@ static uint16_t checksum(const uint8_t *data, size_t size) {
 }
 
 bool startPing(const uint8_t *target) {
-  if (!net.assigned || !net.link || pingRunning || arp.scanning ||
+  if (!net.assigned || !net.link || pingRunning || arp.scanning || testingPorts ||
       dhcpState != DhcpState::Idle) return false;
   command(0x10);
   write8(SOCK0, SN_IR, 0xff);
@@ -505,7 +507,7 @@ static uint32_t ipv4Number(const uint8_t *ip) {
 }
 
 bool startArp() {
-  if (!net.assigned || !net.link || pingRunning || arp.scanning ||
+  if (!net.assigned || !net.link || pingRunning || arp.scanning || testingPorts ||
       dhcpState != DhcpState::Idle) return false;
   const uint32_t mask = ipv4Number(net.address.mask), host = ~mask;
   if (!mask || (host & (host + 1))) return false;
@@ -544,6 +546,7 @@ void stopArp() {
   if (!arp.scanning) return;
   command(0x10);
   arp.scanning = false;
+  arp.status = "Stopped";
 }
 
 static void receiveArp() {
@@ -619,14 +622,77 @@ static void serviceArp() {
 const ArpStats &arpStats() { return arp; }
 const ArpEntry &arpEntry(uint16_t index) { return neighbors[index]; }
 
+static uint8_t portTarget[4], currentPort;
+static uint32_t portStarted;
+static uint16_t sourcePort;
+static PortResult portResults[servicePortCount];
+
+bool startPortTest(const uint8_t *ip) {
+  if (!net.assigned || !net.link || pingRunning || testingPorts ||
+      dhcpState != DhcpState::Idle) return false;
+  stopArp();
+  memcpy(portTarget, ip, sizeof(portTarget));
+  for (auto &result : portResults) result = PortResult::Pending;
+  currentPort = 0;
+  sourcePort = 49152 + esp_random() % 16384;
+  testingPorts = true;
+  return true;
+}
+
+void stopPortTest() {
+  if (!testingPorts) return;
+  command(0x10);
+  testingPorts = false;
+}
+
+PortResult portResult(uint8_t index) { return portResults[index]; }
+
+static void servicePortTest() {
+  if (!net.link) {
+    for (uint8_t i = currentPort; i < servicePortCount; ++i) portResults[i] = PortResult::Error;
+    stopPortTest();
+    return;
+  }
+  auto &result = portResults[currentPort];
+  if (result == PortResult::Pending) {
+    write8(SOCK0, SN_IR, 0xff);
+    write8(SOCK0, SN_MR, 1); // TCP
+    write16(SOCK0, SN_PORT, sourcePort++);
+    if (sourcePort < 49152) sourcePort = 49152;
+    if (command(0x01) && read8(SOCK0, SN_SR) == 0x13) {
+      chipWrite(SOCK0, SN_DIPR, portTarget, sizeof(portTarget));
+      write16(SOCK0, SN_DPORT, servicePorts[currentPort]);
+      portStarted = millis();
+      write8(SOCK0, SN_CR, 0x04); // CONNECT
+      result = PortResult::Testing;
+      return;
+    }
+    result = PortResult::Error;
+  } else {
+    const uint8_t status = read8(SOCK0, SN_SR);
+    const uint8_t irq = read8(SOCK0, SN_IR);
+    if (status == 0x17 || (irq & 1)) result = PortResult::Open;
+    else if ((irq & 8) || millis() - portStarted >= 1800) result = PortResult::Timeout;
+    else if (status == 0) result = PortResult::Closed;
+    else return;
+  }
+  if (result == PortResult::Open) command(0x08); // Send FIN before releasing the socket.
+  command(0x10);
+  if (++currentPort == servicePortCount) testingPorts = false;
+}
+
 void serviceNetwork() {
   static uint32_t lastLinkRead;
   if (millis() - lastLinkRead >= 200) {
-    net.link = read8(COMMON, 0x0039) == 0x04 && (read8(COMMON, 0x002E) & 1);
+    const uint8_t phy = read8(COMMON, 0x002E);
+    net.link = read8(COMMON, 0x0039) == 0x04 && (phy & 1);
+    net.speed100 = phy & 2;
+    net.fullDuplex = phy & 4;
     lastLinkRead = millis();
   }
   if (pingRunning) servicePing();
   else if (arp.scanning) serviceArp();
+  else if (testingPorts) servicePortTest();
   else serviceDhcp();
 }
 

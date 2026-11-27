@@ -1,6 +1,6 @@
 # LAN Tester Mini
 
-A handheld Ethernet diagnostic tool built with a Waveshare ESP32-C5-Touch-LCD-2.8 and a W5500 SPI Ethernet module. Its 320 × 240 touch interface supports DHCP, static IPv4 settings, continuous ICMP ping, and local IPv4 discovery with an IP/MAC list.
+A handheld Ethernet diagnostic tool built with a Waveshare ESP32-C5-Touch-LCD-2.8 and a W5500 SPI Ethernet module. Its 320 × 240 touch interface supports DHCP, static IPv4 settings, continuous ICMP ping, ARP discovery, and TCP service checks.
 
 ## Wiring
 
@@ -32,6 +32,8 @@ arduino-cli compile --fqbn esp32:esp32:esp32c5:CDCOnBoot=cdc --libraries PATH_TO
 - Select **DHCP** to obtain an IP address, mask, and gateway. To configure a static address, tap **IP**, swipe the large address area to edit the mask and gateway, then tap **APPLY**.
 - Select **PING**, enter a target, and tap **START**. **CANCEL** stops the test and keeps the target.
 - From **PING**, tap **ARP** while ping is stopped to discover devices on the local subnet. Scroll the results to see IP and MAC addresses. **CANCEL** returns to the ping editor.
+- Tap a device in the ARP list to check TCP ports 80 and 443 (WEB), 22 (SSH), 3389 (RDP), and 445 (Samba). Selecting a device stops any active ARP scan and keeps its results. **BACK** returns to the list.
+- The link indicator shows the connection state, negotiated speed (10 or 100 Mb/s), and duplex mode.
 
 ## Attribution
 
