@@ -18,13 +18,13 @@ The tested wiring uses 3.3 V power and leaves RST and INT disconnected. The firm
 ## Build
 
 1. Install the Espressif Arduino-ESP32 board package, version 3.3.12.
-2. Download the [Waveshare board repository](https://github.com/waveshareteam/ESP32-C5-Touch-LCD-2.8). Add its `examples/arduino/libraries` folder to the Arduino library search path, including the bundled LVGL 8.4.0, `lv_conf.h`, and `board_config`.
-3. Open `Codex_LanTester/Codex_LanTester.ino`, select **ESP32C5 Dev Module**, enable **USB CDC On Boot**, select the board's serial port, and upload.
+2. Download the [Waveshare board repository](https://github.com/waveshareteam/ESP32-C5-Touch-LCD-2.8). Add its `examples/arduino/libraries` folder to the Arduino library search path for the bundled LVGL 8.4.0 and `board_config`. The sketch's `build_opt.h` selects a smaller LVGL memory pool to leave room for Wi-Fi.
+3. Open `Codex_LanTester/Codex_LanTester.ino`, select **ESP32C5 Dev Module**, enable **USB CDC On Boot**, and select **No FS 4MB (2MB APP x2)** as the partition scheme. Select the board's serial port and upload.
 
 For Arduino CLI, pass the path to the Waveshare library directory:
 
 ```text
-arduino-cli compile --fqbn esp32:esp32:esp32c5:CDCOnBoot=cdc --libraries PATH_TO_WAVESHARE_ARDUINO_LIBRARIES Codex_LanTester
+arduino-cli compile --fqbn esp32:esp32:esp32c5:CDCOnBoot=cdc,PartitionScheme=no_fs --libraries PATH_TO_WAVESHARE_ARDUINO_LIBRARIES Codex_LanTester
 ```
 
 ## Use
@@ -34,6 +34,17 @@ arduino-cli compile --fqbn esp32:esp32:esp32c5:CDCOnBoot=cdc --libraries PATH_TO
 - From **PING**, tap **ARP** while ping is stopped to discover devices on the local subnet. Scroll the results to see IP and MAC addresses. **CANCEL** returns to the ping editor.
 - Tap a device in the ARP list to check TCP ports 80 and 443 (WEB), 22 (SSH), 3389 (RDP), and 445 (Samba). Selecting a device stops any active ARP scan and keeps its results. **BACK** returns to the list.
 - The top two lines show link state, negotiated speed (10 or 100 Mb/s), duplex mode, mask, and gateway. The orange bar beside the static address marks the swipe area for IP, mask, and gateway editing.
+
+## Wi-Fi management
+
+1. Swipe the bottom row left from the orange marker to reveal **WI-FI**, **WEB**, and **INFO**.
+2. Under **WI-FI**, tap **START SETUP AP**. The screen shows the hotspot name. **WEB** shows the setup URL and the generated password, which is also the hotspot password.
+3. Join the hotspot from a phone or laptop and open `http://192.168.4.1/`. Log in as `admin` with the password shown under **WEB**.
+4. To enable remote management, enter the management Wi-Fi SSID and password in the setup page. After the tester connects, **WEB** shows its Wi-Fi address. Join the management network, open that address, and use **W5500 Ethernet** to save and apply changes. Turn off the setup hotspot once it is no longer needed.
+
+The web server runs over the ESP32 Wi-Fi interface. Ethernet changes apply only to W5500 and leave Wi-Fi settings alone. The management page uses HTTP with Digest authentication. Use it on a trusted management network. The device generates its password locally, and Wi-Fi credentials are stored on the tester.
+
+**INFO** shows the firmware version, measured battery voltage, and ambient temperature when available.
 
 ## Attribution
 

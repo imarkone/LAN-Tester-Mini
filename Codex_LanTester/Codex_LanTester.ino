@@ -7,6 +7,7 @@
 #include <esp_heap_caps.h>
 
 #include "NetworkProbe.h"
+#include "Management.h"
 #include "Board_IO.h"
 #include "Display_ST7789.h"
 #include "Touch_CST3530.h"
@@ -19,12 +20,11 @@
 #error "This example follows the ST7789 reference project and passes LVGL RGB565 data directly. Keep LV_COLOR_16_SWAP 0."
 #endif
 
-static constexpr int LCD_DRAW_BUF_HEIGHT = 40;
+static constexpr int LCD_DRAW_BUF_HEIGHT = 16;
 
 static bool touch_ready = false;
 static lv_disp_draw_buf_t draw_buf;
 static lv_color_t *draw_buf_1 = nullptr;
-static lv_color_t *draw_buf_2 = nullptr;
 static lv_disp_drv_t disp_drv;
 static lv_indev_drv_t indev_drv;
 
@@ -94,6 +94,11 @@ static size_t arpIpUsed, arpMacUsed;
 static uint16_t arpShown;
 static bool viewingArp, viewingPorts;
 static lv_obj_t *footer[4];
+static lv_obj_t *footerStrip, *diagnosticsPage, *settingsPage, *settingsButton;
+static lv_obj_t *managementPanel, *managementTitle, *managementText;
+static uint8_t managementView;
+static bool managementStarted;
+static constexpr char firmwareVersion[] = "0.2.0";
 static constexpr uint32_t background = 0x101820, control = 0x25384B, selected = 0x235BA8;
 
 static void setLabel(lv_obj_t *obj, const char *text) {
@@ -248,11 +253,11 @@ static uint32_t packed(const uint8_t *bytes) {
          (uint32_t(bytes[2]) << 8) | bytes[3];
 }
 
-static const char *validateStatic() {
-  const uint32_t ip = packed(draft.ip), mask = packed(draft.mask), gw = packed(draft.gateway);
+static const char *validateStatic(const NetworkConfig &config) {
+  const uint32_t ip = packed(config.ip), mask = packed(config.mask), gw = packed(config.gateway);
   const uint32_t host = ~mask;
   if (!mask || (host & (host + 1))) return "Invalid mask";
-  if (!draft.ip[0] || draft.ip[0] == 127 || draft.ip[0] >= 224 ||
+  if (!config.ip[0] || config.ip[0] == 127 || config.ip[0] >= 224 ||
       (host > 1 && (!(ip & host) || (ip & host) == host))) return "Invalid board IP";
   if (gw && (((gw ^ ip) & mask) || gw == ip ||
              (host > 1 && (!(gw & host) || (gw & host) == host)))) return "Invalid GW";
@@ -266,6 +271,49 @@ static bool saveConfig(const NetworkConfig &config, bool useStatic) {
   memcpy(record + 8, config.gateway, 4);
   record[12] = useStatic;
   return storageReady && preferences.putBytes("net", record, sizeof(record)) == sizeof(record);
+}
+
+static void serviceManagement() {
+  if (!managementStarted) return;
+  EthernetSettings request;
+  if (readEthernetRequest(request)) {
+    const char *error = nullptr;
+    if (running || viewingArp || viewingPorts) error = "Stop the active diagnostic on the tester first.";
+    else if (request.useStatic) error = validateStatic(request.config);
+    if (!error && !saveConfig(request.config, request.useStatic)) error = "Could not save Ethernet settings.";
+    if (!error) {
+      saved = draft = request.config;
+      staticMode = editingStatic = request.useStatic;
+      applyNetwork(staticMode, saved);
+      if (field != PingTarget) selectField(BoardIP);
+      if (staticMode && !networkState().assigned) error = networkState().status;
+    }
+    const EthernetSettings snapshot{saved, networkState().address, staticMode};
+    publishEthernet(snapshot);
+    completeEthernetRequest(error);
+  }
+}
+
+static void closeManagement() {
+  managementView = 0;
+  lv_obj_add_flag(managementPanel, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void managementClick(lv_event_t *event) {
+  if (running || viewingArp || viewingPorts) return;
+  const auto action = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+  if (action == 0) {
+    closeManagement();
+    lv_obj_scroll_to_x(footerStrip, 0, LV_ANIM_ON);
+    return;
+  }
+  managementView = action;
+  lv_obj_move_foreground(managementPanel);
+  lv_obj_clear_flag(managementPanel, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void hotspotClick(lv_event_t *) {
+  if (managementStarted && managementView == 1) toggleSetupHotspot();
 }
 
 static void selectArpHost(lv_event_t *) {
@@ -295,6 +343,7 @@ static void selectArpHost(lv_event_t *) {
 
 static void footerClick(lv_event_t *event) {
   const auto action = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+  closeManagement();
   if (viewingPorts) {
     if (action == 1) {
       stopPortTest();
@@ -354,7 +403,7 @@ static void footerClick(lv_event_t *event) {
       setLabel(message, "Select IP to edit");
       return;
     }
-    if (const char *error = validateStatic()) {
+    if (const char *error = validateStatic(draft)) {
       setLabel(message, error);
       return;
     }
@@ -487,18 +536,148 @@ static void createEditor() {
   }
   lv_obj_add_flag(portPanel, LV_OBJ_FLAG_HIDDEN);
 
+  footerStrip = lv_obj_create(screen);
+  lv_obj_remove_style_all(footerStrip);
+  lv_obj_set_pos(footerStrip, 0, 207);
+  lv_obj_set_size(footerStrip, 320, 33);
+  lv_obj_set_scroll_dir(footerStrip, LV_DIR_HOR);
+  lv_obj_set_scroll_snap_x(footerStrip, LV_SCROLL_SNAP_START);
+  lv_obj_set_scrollbar_mode(footerStrip, LV_SCROLLBAR_MODE_OFF);
+  lv_obj_add_flag(footerStrip, LV_OBJ_FLAG_SCROLL_ONE);
+  auto makePage = [](int x) {
+    lv_obj_t *page = lv_obj_create(footerStrip);
+    lv_obj_remove_style_all(page);
+    lv_obj_set_pos(page, x, 0);
+    lv_obj_set_size(page, 320, 33);
+    lv_obj_clear_flag(page, LV_OBJ_FLAG_SCROLLABLE);
+    return page;
+  };
+  diagnosticsPage = makePage(0);
+  settingsPage = makePage(320);
   static const char *captions[] = {"IP", "APPLY", "DHCP", "PING"};
   const int positions[] = {0, 66, 170, 246};
   const int widths[] = {64, 102, 74, 74};
   for (uintptr_t i = 0; i < 4; ++i) {
-    footer[i] = makeButton(screen, captions[i], positions[i], 207, widths[i], 33,
+    footer[i] = makeButton(diagnosticsPage, captions[i], positions[i], 0, widths[i] - (i == 3 ? 5 : 0), 33,
                            footerClick, reinterpret_cast<void *>(i), &lv_font_montserrat_14);
   }
+  static const char *settingsNames[] = {"BACK", "WI-FI", "WEB", "INFO"};
+  for (uintptr_t i = 0; i < 4; ++i) {
+    makeButton(settingsPage, settingsNames[i], 5 + i * 79, 0, 77, 33,
+               managementClick, reinterpret_cast<void *>(i), &lv_font_montserrat_14);
+  }
+  for (auto *page : {diagnosticsPage, settingsPage}) {
+    lv_obj_t *mark = lv_obj_create(page);
+    lv_obj_remove_style_all(mark);
+    lv_obj_clear_flag(mark, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(mark, 3, 24);
+    lv_obj_set_pos(mark, page == diagnosticsPage ? 317 : 0, 4);
+    lv_obj_set_style_bg_color(mark, lv_color_hex(0xFFA545), 0);
+    lv_obj_set_style_bg_opa(mark, LV_OPA_COVER, 0);
+  }
+  managementPanel = lv_obj_create(screen);
+  lv_obj_remove_style_all(managementPanel);
+  lv_obj_clear_flag(managementPanel, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_pos(managementPanel, 0, 33);
+  lv_obj_set_size(managementPanel, 320, 173);
+  lv_obj_set_style_bg_color(managementPanel, lv_color_hex(background), 0);
+  lv_obj_set_style_bg_opa(managementPanel, LV_OPA_COVER, 0);
+  managementTitle = makeLabel(managementPanel, "", 8, 5, &lv_font_montserrat_28);
+  managementText = makeLabel(managementPanel, "", 8, 43, &lv_font_montserrat_14);
+  lv_obj_set_width(managementText, 302);
+  lv_obj_set_style_text_line_space(managementText, 4, 0);
+  settingsButton = makeButton(managementPanel, "START SETUP AP", 8, 132, 210, 37,
+                              hotspotClick, nullptr, &lv_font_montserrat_14);
+  lv_obj_add_flag(managementPanel, LV_OBJ_FLAG_HIDDEN);
   lv_obj_update_layout(screen);
   Serial.printf("Layout %dx%d; keypad %dx%d; footer height %d\n",
                 lv_disp_get_hor_res(nullptr), lv_disp_get_ver_res(nullptr),
                 lv_obj_get_width(digits), lv_obj_get_height(digits), lv_obj_get_height(footer[1]));
   refreshEditor();
+}
+
+static bool readAmbientTemperature(float &temperature) {
+  // SHTC3 sequence from the Waveshare board example.
+  constexpr uint8_t sensor = 0x70;
+  auto command = [](uint16_t value) {
+    Wire.beginTransmission(sensor);
+    Wire.write(value >> 8);
+    Wire.write(value & 0xff);
+    return Wire.endTransmission() == 0;
+  };
+  if (!command(0x3517)) return false;
+  delayMicroseconds(240);
+  if (!command(0x7866)) {
+    command(0xB098);
+    return false;
+  }
+  delay(20);
+  const size_t received = Wire.requestFrom(sensor, static_cast<uint8_t>(6));
+  uint8_t data[6] = {};
+  for (size_t i = 0; i < received && i < sizeof(data); ++i) data[i] = Wire.read();
+  command(0xB098);
+  if (received != sizeof(data)) return false;
+  uint8_t crc = 0xff;
+  for (uint8_t i = 0; i < 2; ++i) {
+    crc ^= data[i];
+    for (uint8_t bit = 0; bit < 8; ++bit) crc = (crc & 0x80) ? (crc << 1) ^ 0x31 : crc << 1;
+  }
+  if (crc != data[2]) return false;
+  const uint16_t raw = (uint16_t(data[0]) << 8) | data[1];
+  temperature = -45.0f + 175.0f * raw / 65535.0f;
+  return true;
+}
+
+static void refreshManagement() {
+  if (!managementView) return;
+  ManagementState state{};
+  if (managementStarted) managementState(state);
+  static const char *titles[] = {"", "WI-FI", "WEB", "INFO"};
+  setLabel(managementTitle, titles[managementView]);
+  char text[240];
+  if (managementView == 1) {
+    if (!managementStarted) lv_obj_add_state(settingsButton, LV_STATE_DISABLED);
+    lv_obj_clear_flag(settingsButton, LV_OBJ_FLAG_HIDDEN);
+    setLabel(lv_obj_get_child(settingsButton, 0), state.apOn ? "STOP SETUP AP" : "START SETUP AP");
+    snprintf(text, sizeof(text), "Station: %s\nSSID: %s\nSetup AP: %s%s",
+             state.connected ? state.wifiIp : "not connected", state.network[0] ? state.network : "-",
+             state.apOn ? state.hotspot : "off", state.apOn ? "\nSee WEB for password and URL." : "");
+  } else {
+    lv_obj_add_flag(settingsButton, LV_OBJ_FLAG_HIDDEN);
+    if (managementView == 2) {
+      if (state.apOn || state.connected) {
+        snprintf(text, sizeof(text), "%s%s%s%s\nUser: admin\nPassword:\n%s",
+                 state.connected ? "http://" : "", state.wifiIp,
+                 state.apOn ? (state.connected ? "\nSetup: http://" : "Setup: http://") : "",
+                 state.apIp, state.key);
+      } else {
+        snprintf(text, sizeof(text), "Open WI-FI to start the setup hotspot.");
+      }
+    } else {
+      static uint32_t sampled;
+      static char battery[20] = "Unavailable";
+      static char temperature[20] = "Unavailable";
+      if (!sampled || millis() - sampled >= 1000) {
+        float voltage;
+        uint16_t raw;
+        if (Board_ReadBatteryVoltage(voltage, raw) && voltage >= 2.0f) {
+          snprintf(battery, sizeof(battery), "%.2f V", static_cast<double>(voltage));
+        } else {
+          strlcpy(battery, "Unavailable", sizeof(battery));
+        }
+        float ambient;
+        if (readAmbientTemperature(ambient)) {
+          snprintf(temperature, sizeof(temperature), "%.1f C", static_cast<double>(ambient));
+        } else {
+          strlcpy(temperature, "Unavailable", sizeof(temperature));
+        }
+        sampled = millis();
+      }
+      snprintf(text, sizeof(text), "Firmware %s\nBattery: %s\nAmbient: %s\nEthernet: W5500",
+               firmwareVersion, battery, temperature);
+    }
+  }
+  setLabel(managementText, text);
 }
 
 static void refreshScreen() {
@@ -526,6 +705,12 @@ static void refreshScreen() {
   lv_obj_set_style_bg_color(footer[3], lv_color_hex(field == PingTarget ? selected : control), 0);
   lv_obj_set_style_bg_color(footer[2], lv_color_hex(viewingArp || (field != PingTarget && !staticMode) ? selected : control), 0);
   lv_obj_set_style_bg_color(footer[0], lv_color_hex(field != PingTarget && editingStatic ? selected : control), 0);
+  if (running || viewingArp || viewingPorts) {
+    lv_obj_clear_flag(footerStrip, LV_OBJ_FLAG_SCROLLABLE);
+  } else {
+    lv_obj_add_flag(footerStrip, LV_OBJ_FLAG_SCROLLABLE);
+  }
+  refreshManagement();
   if (viewingPorts) {
     static const char *states[] = {"PENDING", "TESTING", "OPEN", "CLOSED", "TIMEOUT", "ERROR"};
     for (uint8_t i = 0; i < servicePortCount; ++i) {
@@ -591,22 +776,14 @@ static void setupDisplay()
 
   const uint32_t buf_pixels = LCD_WIDTH * LCD_DRAW_BUF_HEIGHT;
   draw_buf_1 = static_cast<lv_color_t *>(heap_caps_malloc(buf_pixels * sizeof(lv_color_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-  draw_buf_2 = static_cast<lv_color_t *>(heap_caps_malloc(buf_pixels * sizeof(lv_color_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-  if (!draw_buf_1 || !draw_buf_2) {
-    free(draw_buf_1);
-    free(draw_buf_2);
-    draw_buf_1 = static_cast<lv_color_t *>(heap_caps_malloc(buf_pixels * sizeof(lv_color_t), MALLOC_CAP_8BIT));
-    draw_buf_2 = static_cast<lv_color_t *>(heap_caps_malloc(buf_pixels * sizeof(lv_color_t), MALLOC_CAP_8BIT));
-  }
-
-  if (!draw_buf_1 || !draw_buf_2) {
+  if (!draw_buf_1) {
     Serial.println("LVGL draw buffer allocation failed");
     while (true) {
       delay(1000);
     }
   }
 
-  lv_disp_draw_buf_init(&draw_buf, draw_buf_1, draw_buf_2, buf_pixels);
+  lv_disp_draw_buf_init(&draw_buf, draw_buf_1, nullptr, buf_pixels);
 
   lv_disp_drv_init(&disp_drv);
   disp_drv.hor_res = LCD_WIDTH;
@@ -647,12 +824,18 @@ void setup() {
   setupDisplay();
   setupNetwork();
   applyNetwork(staticMode, saved);
+  managementStarted = setupManagement();
 }
 
 void loop() {
   serviceNetwork();
+  serviceManagement();
   static uint32_t refreshed;
   if (millis() - refreshed >= 100) {
+    if (managementStarted) {
+      const EthernetSettings snapshot{saved, networkState().address, staticMode};
+      publishEthernet(snapshot);
+    }
     refreshScreen();
     refreshed = millis();
   }
