@@ -57,7 +57,13 @@ bool startTaggedInterface(const NetworkConfig &config, bool useStatic, const uin
   interface = esp_netif_new(&options);
   if (!interface) return false;
   esp_netif_action_start(interface, nullptr, 0, nullptr);
-  return esp_netif_get_netif_impl_index(interface) > 0;
+  // The custom driver must set the live lwIP address before link-up starts DHCP.
+  if (esp_netif_get_netif_impl_index(interface) <= 0 ||
+      esp_netif_set_mac(interface, base.mac) != ESP_OK) {
+    stopTaggedInterface();
+    return false;
+  }
+  return true;
 }
 
 void stopTaggedInterface() {

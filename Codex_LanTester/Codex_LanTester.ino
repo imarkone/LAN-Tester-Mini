@@ -24,6 +24,8 @@
 static constexpr int LCD_DRAW_BUF_HEIGHT = 16;
 
 static bool touch_ready = false;
+static uint8_t touchReadFailures;
+static uint32_t lastTouchRecovery;
 static lv_disp_draw_buf_t draw_buf;
 static lv_color_t *draw_buf_1 = nullptr;
 static lv_disp_drv_t disp_drv;
@@ -54,7 +56,12 @@ static void touch_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
   uint8_t touchpad_cnt = 0;
 
   if (touch_ready) {
-    Touch2_Read_Data();
+    if (!Touch2_Read_Data()) {
+      if (touchReadFailures < 3) ++touchReadFailures;
+      data->state = LV_INDEV_STATE_REL;
+      return;
+    }
+    touchReadFailures = 0;
     uint8_t pressed = Touch2_Get_XY(touchpad_x, touchpad_y, strength, &touchpad_cnt, CST3530_LCD_TOUCH_MAX_POINTS);
 
     if (pressed && touchpad_cnt > 0) {
@@ -87,6 +94,13 @@ static bool replaceDigits = true;
 static uint8_t selectedOctet;
 static lv_obj_t *statusLine, *linkLine, *fieldLabel, *message, *octetButtons[4], *swipeHint;
 static lv_obj_t *presets, *digits, *results, *lastResult, *counts, *elapsed;
+static lv_obj_t *dhcpPanel, *dhcpStateLabel;
+static bool staticApplyPending;
+static const char *ipKeys[] = {"1", "2", "3", "\n", "4", "5", "6", "\n",
+                               "7", "8", "9", "\n", "APPLY", "0", "NEXT", ""};
+static const char *pingKeys[] = {"1", "2", "3", "\n", "4", "5", "6", "\n",
+                                 "7", "8", "9", "\n", "0", "NEXT", ""};
+static void applyStaticDraft();
 static lv_obj_t *addressPanel, *arpPanel, *arpProgress, *arpList, *arpIps, *arpMacs;
 static lv_obj_t *portPanel, *portHost, *portMac, *portLabels[servicePortCount];
 static constexpr int arpLineSpace = 14;
@@ -147,7 +161,7 @@ static uint8_t *editedValue() {
 
 static void refreshEditor() {
   static const char *names[] = {"", "MASK", "GW", "PING TARGET"};
-  setLabel(fieldLabel, names[field]);
+  setLabel(fieldLabel, field == BoardIP && editingStatic ? "STATIC" : names[field]);
   if (field != PingTarget && editingStatic) lv_obj_clear_flag(swipeHint, LV_OBJ_FLAG_HIDDEN);
   else lv_obj_add_flag(swipeHint, LV_OBJ_FLAG_HIDDEN);
   const auto &net = networkState();
@@ -167,6 +181,11 @@ static void selectField(Field next) {
   selectedOctet = 0;
   replaceDigits = true;
   setLabel(message, "");
+  const char **map = field == PingTarget ? pingKeys : ipKeys;
+  if (lv_btnmatrix_get_map(digits) != map) {
+    lv_btnmatrix_set_map(digits, map);
+    lv_btnmatrix_set_btn_ctrl_all(digits, LV_BTNMATRIX_CTRL_CLICK_TRIG | LV_BTNMATRIX_CTRL_NO_REPEAT);
+  }
   refreshEditor();
 }
 
@@ -211,8 +230,7 @@ static void showArp(bool active) {
 }
 
 static void selectOctet(lv_event_t *event) {
-  if (running) return;
-  if (field == BoardIP) editingStatic = true;
+  if (running || (field != PingTarget && !editingStatic)) return;
   selectedOctet = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
   replaceDigits = true;
   setLabel(message, "");
@@ -220,17 +238,20 @@ static void selectOctet(lv_event_t *event) {
 }
 
 static void editOctet(lv_event_t *event) {
-  if (running) return;
+  if (running || (field != PingTarget && !editingStatic)) return;
   lv_obj_t *matrix = lv_event_get_target(event);
   const bool preset = matrix == presets;
   const char *key = lv_btnmatrix_get_btn_text(matrix, lv_btnmatrix_get_selected_btn(matrix));
   if (!key) return;
-  if (field == BoardIP) editingStatic = true;
+  if (!strcmp(key, "APPLY")) {
+    applyStaticDraft();
+    return;
+  }
   uint8_t &octet = editedValue()[selectedOctet];
   if (strcmp(key, "NEXT") == 0) {
     selectedOctet = (selectedOctet + 1) % 4;
     replaceDigits = true;
-  } else if (strcmp(key, "DEL") == 0) {
+  } else if (strcmp(key, "<") == 0) {
     octet /= 10;
     replaceDigits = false;
   } else {
@@ -242,6 +263,7 @@ static void editOctet(lv_event_t *event) {
       return;
     }
     octet = candidate;
+    if (preset) selectedOctet = (selectedOctet + 1) % 4;
     replaceDigits = preset;
   }
   setLabel(message, "");
@@ -286,6 +308,32 @@ static bool saveConfig(const NetworkConfig &config, bool useStatic, uint16_t vla
   return storageReady && preferences.putBytes("net", record, sizeof(record)) == sizeof(record);
 }
 
+static void applyStaticDraft() {
+  if (!editingStatic || field == PingTarget) return;
+  if (const char *error = validateStatic(draft)) {
+    setLabel(message, error);
+    requestTouchError();
+    return;
+  }
+  if (!saveConfig(draft, true, savedVlan)) {
+    setLabel(message, "Save failed");
+    requestTouchError();
+    return;
+  }
+  saved = draft;
+  staticMode = true;
+  staticApplyPending = true;
+  requestTouchClick();
+  applyNetwork(true, saved, savedVlan);
+  setLabel(message, "Applying static IP...");
+}
+
+static void renewDhcp(lv_event_t *) {
+  if (running || viewingArp || viewingPorts || editingStatic || field == PingTarget) return;
+  staticApplyPending = false;
+  applyNetwork(false, saved, savedVlan);
+}
+
 static void serviceManagement() {
   if (!managementStarted) return;
   EthernetSettings request;
@@ -297,6 +345,7 @@ static void serviceManagement() {
     if (!error) {
       saved = draft = request.config;
       staticMode = editingStatic = request.useStatic;
+      staticApplyPending = false;
       savedVlan = request.vlan;
       applyNetwork(staticMode, saved, savedVlan);
       if (field != PingTarget) selectField(BoardIP);
@@ -436,7 +485,6 @@ static void footerClick(lv_event_t *event) {
     return;
   }
   if (action == 0) {
-    editingStatic = true;
     selectField(BoardIP);
   } else if (action == 3) {
     selectField(PingTarget);
@@ -446,11 +494,18 @@ static void footerClick(lv_event_t *event) {
       else setLabel(message, "Check link, IP and mask");
       return;
     }
+    if (!editingStatic) {
+      editingStatic = true;
+      selectField(BoardIP);
+      return;
+    }
     if (!saveConfig(saved, false, savedVlan)) {
       setLabel(message, "Save failed");
+      requestTouchError();
       return;
     }
     staticMode = editingStatic = false;
+    staticApplyPending = false;
     selectField(BoardIP);
     applyNetwork(false, saved, savedVlan);
   } else if (field == PingTarget) {
@@ -465,24 +520,6 @@ static void footerClick(lv_event_t *event) {
     }
     setLabel(message, "");
     showRunning(true);
-  } else {
-    if (!editingStatic) {
-      setLabel(message, "Select IP to edit");
-      return;
-    }
-    if (const char *error = validateStatic(draft)) {
-      setLabel(message, error);
-      requestTouchError();
-      return;
-    }
-    if (!saveConfig(draft, true, savedVlan)) {
-      setLabel(message, "Save failed");
-      return;
-    }
-    saved = draft;
-    staticMode = true;
-    applyNetwork(true, saved, savedVlan);
-    setLabel(message, networkState().assigned ? "Applied" : networkState().status);
   }
 }
 
@@ -554,11 +591,18 @@ static void createEditor() {
     if (i < 3) makeLabel(address, ".", 73 + 80 * i, 5, &lv_font_montserrat_28);
   }
 
-  static const char *quick[] = {"192", "168", "255", "10", "1", "0", ""};
-  static const char *keys[] = {"1", "2", "3", "\n", "4", "5", "6", "\n",
-                               "7", "8", "9", "\n", "DEL", "0", "NEXT", ""};
+  static const char *quick[] = {"192", "168", "255", "10", "<", ""};
   presets = makeKeypad(screen, quick, 71, 25, editOctet);
-  digits = makeKeypad(screen, keys, 98, 106, editOctet);
+  lv_btnmatrix_set_btn_width(presets, 4, 2);
+  digits = makeKeypad(screen, ipKeys, 98, 106, editOctet);
+  dhcpPanel = lv_obj_create(screen);
+  lv_obj_remove_style_all(dhcpPanel);
+  lv_obj_clear_flag(dhcpPanel, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_pos(dhcpPanel, 0, 71);
+  lv_obj_set_size(dhcpPanel, 320, 133);
+  dhcpStateLabel = makeLabel(dhcpPanel, "", 10, 12, &lv_font_montserrat_14);
+  makeButton(dhcpPanel, "RENEW", 10, 58, 145, 38, renewDhcp, nullptr, &lv_font_montserrat_14);
+  lv_obj_add_flag(dhcpPanel, LV_OBJ_FLAG_HIDDEN);
 
   results = lv_obj_create(screen);
   lv_obj_remove_style_all(results);
@@ -627,7 +671,7 @@ static void createEditor() {
   };
   diagnosticsPage = makePage(0);
   settingsPage = makePage(320);
-  static const char *captions[] = {"IP", "APPLY", "DHCP", "PING"};
+  static const char *captions[] = {"IP", "START", "DHCP", "PING"};
   const int positions[] = {0, 66, 170, 246};
   const int widths[] = {64, 102, 74, 74};
   for (uintptr_t i = 0; i < 4; ++i) {
@@ -779,6 +823,27 @@ static void refreshScreen() {
   const auto &m = net.address.mask;
   const auto &g = net.address.gateway;
   char line[80];
+  const bool showDhcp = !managementView && field == BoardIP && !editingStatic && !viewingArp;
+  const bool showKeys = !running && !viewingArp && (field == PingTarget || editingStatic);
+  for (auto *keypad : {presets, digits}) {
+    if (showKeys) lv_obj_clear_flag(keypad, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(keypad, LV_OBJ_FLAG_HIDDEN);
+  }
+  if (showDhcp) {
+    lv_obj_clear_flag(dhcpPanel, LV_OBJ_FLAG_HIDDEN);
+    const char *lease = net.assigned ? "Lease received" : !net.link ? "No link" :
+                        strcmp(net.status, "DHCP: no lease") == 0 ? "No lease" : "Waiting for lease";
+    if (savedVlan) snprintf(line, sizeof(line), "DHCP / VLAN %u  -  %s", savedVlan, lease);
+    else snprintf(line, sizeof(line), "DHCP  -  %s", lease);
+    setLabel(dhcpStateLabel, line);
+  } else lv_obj_add_flag(dhcpPanel, LV_OBJ_FLAG_HIDDEN);
+  if (staticApplyPending && field != PingTarget) {
+    if (net.assigned || !strcmp(net.status, "VLAN interface unavailable") ||
+        !strcmp(net.status, "IP write failed")) {
+      staticApplyPending = false;
+      setLabel(message, net.assigned ? "Static IP applied" : net.status);
+    } else if (!net.link) setLabel(message, "Static IP: no link");
+  }
   const char *link = !net.link ? "DOWN" : net.speed100
           ? (net.fullDuplex ? "UP 100M Full" : "UP 100M Half")
           : (net.fullDuplex ? "UP 10M Full" : "UP 10M Half");
@@ -789,16 +854,22 @@ static void refreshScreen() {
   setLabel(statusLine, line);
   if (field == BoardIP && !editingStatic) {
     refreshEditor();
-    setLabel(message, net.status);
   }
   if (!viewingArp && lv_label_get_text(message)[0]) lv_obj_add_flag(statusLine, LV_OBJ_FLAG_HIDDEN);
   else lv_obj_clear_flag(statusLine, LV_OBJ_FLAG_HIDDEN);
-  setLabel(lv_obj_get_child(footer[1], 0), viewingPorts ? "BACK" : running || viewingArp
-           ? "CANCEL" : field == PingTarget ? "START" : "APPLY");
-  setLabel(lv_obj_get_child(footer[2], 0), field == PingTarget ? "ARP" : "DHCP");
+  const bool pingFooter = field == PingTarget || viewingArp || viewingPorts;
+  if (pingFooter) lv_obj_clear_flag(footer[1], LV_OBJ_FLAG_HIDDEN);
+  else lv_obj_add_flag(footer[1], LV_OBJ_FLAG_HIDDEN);
+  lv_obj_set_width(footer[0], pingFooter ? 64 : 104);
+  lv_obj_set_x(footer[2], pingFooter ? 170 : 106);
+  lv_obj_set_width(footer[2], pingFooter ? 74 : 104);
+  lv_obj_set_x(footer[3], pingFooter ? 246 : 212);
+  lv_obj_set_width(footer[3], pingFooter ? 69 : 103);
+  setLabel(lv_obj_get_child(footer[1], 0), viewingPorts ? "BACK" : running || viewingArp ? "CANCEL" : "START");
+  setLabel(lv_obj_get_child(footer[2], 0), field == PingTarget ? "ARP" : editingStatic ? "DHCP OFF" : "DHCP ON");
   lv_obj_set_style_bg_color(footer[3], lv_color_hex(field == PingTarget ? selected : control), 0);
-  lv_obj_set_style_bg_color(footer[2], lv_color_hex(viewingArp || (field != PingTarget && !staticMode) ? selected : control), 0);
-  lv_obj_set_style_bg_color(footer[0], lv_color_hex(field != PingTarget && editingStatic ? selected : control), 0);
+  lv_obj_set_style_bg_color(footer[2], lv_color_hex(viewingArp ? selected : control), 0);
+  lv_obj_set_style_bg_color(footer[0], lv_color_hex(field != PingTarget ? selected : control), 0);
   for (uint8_t i = 1; i < 5; ++i) {
     lv_obj_set_style_text_color(lv_obj_get_child(settingsTabs[i], 0),
                                 lv_color_hex(managementView == i ? accent : 0xF1F5F9), 0);
@@ -864,6 +935,10 @@ static void refreshScreen() {
 static void setupDisplay()
 {
   Serial.begin(115200);
+#if ARDUINO_USB_MODE
+  // USB host backpressure must never stall the display and touch loop.
+  Serial.setTxTimeoutMs(0);
+#endif
   delay(1500);
   Serial.println();
   Serial.println("ESP32-C5-Touch-LCD-2.8 LAN Tester Mini");
@@ -899,12 +974,10 @@ static void setupDisplay()
   disp_drv.draw_buf = &draw_buf;
   lv_disp_drv_register(&disp_drv);
 
-  if (touch_ready) {
-    lv_indev_drv_init(&indev_drv);
-    indev_drv.type = LV_INDEV_TYPE_POINTER;
-    indev_drv.read_cb = touch_read;
-    lv_indev_drv_register(&indev_drv);
-  }
+  lv_indev_drv_init(&indev_drv);
+  indev_drv.type = LV_INDEV_TYPE_POINTER;
+  indev_drv.read_cb = touch_read;
+  lv_indev_drv_register(&indev_drv);
 
   createEditor();
   lv_refr_now(NULL);
@@ -919,8 +992,11 @@ static void serviceDisplay()
   lv_tick_inc(now - previous);
   previous = now;
   lv_timer_handler();
-
-
+  if ((!touch_ready || touchReadFailures >= 3) && now - lastTouchRecovery >= 2000) {
+    lastTouchRecovery = now;
+    touch_ready = TOUCH2_Init();
+    touchReadFailures = 0;
+  }
 }
 
 
@@ -933,6 +1009,7 @@ void setup() {
 }
 
 void loop() {
+  serviceDisplay();
   serviceNetwork();
   serviceManagement();
   static uint32_t refreshed;
@@ -965,7 +1042,6 @@ void loop() {
     refreshScreen();
     refreshed = millis();
   }
-  serviceDisplay();
   serviceTouchSound();
   delay(5);
 }

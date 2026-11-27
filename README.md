@@ -29,7 +29,7 @@ arduino-cli compile --fqbn esp32:esp32:esp32c5:CDCOnBoot=cdc,PartitionScheme=no_
 
 ## Use
 
-- Select **DHCP** to obtain an IP address, mask, and gateway. To configure a static address, tap **IP**, swipe the large address area to edit the mask and gateway, then tap **APPLY**.
+- On **IP**, use **DHCP ON/OFF** to switch modes. DHCP shows the current lease and a **RENEW** button. With DHCP off, swipe the large address area to edit the static IP, mask, and gateway, then use **APPLY** on the keypad. Presets advance to the next octet and **<** deletes a digit.
 - Select **PING**, enter a target, and tap **START**. **CANCEL** stops the test and keeps the target.
 - From **PING**, tap **ARP** while ping is stopped to discover devices on the local subnet. Scroll the results to see IP and MAC addresses. **CANCEL** returns to the ping editor.
 - Tap a device in the ARP list to check TCP ports 80 and 443 (WEB), 22 (SSH), 3389 (RDP), and 445 (Samba). Selecting a device stops any active ARP scan and keeps its results. **BACK** returns to the list.

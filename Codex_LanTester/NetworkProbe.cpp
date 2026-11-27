@@ -29,6 +29,8 @@ static uint16_t vlanId;
 static int pingFd = -1, portFd = -1;
 static bool vlanReady, vlanSending;
 static uint32_t vlanSentAt;
+static bool vlanDhcpTx, vlanArpTx;
+static uint32_t vlanRxFrames, vlanRxMatching, vlanReportAt;
 
 struct Reply {
   uint8_t type = 0;
@@ -288,6 +290,9 @@ void applyNetwork(bool useStatic, const NetworkConfig &config, uint16_t vlan) {
   stopTaggedInterface();
   vlanId = vlan;
   vlanReady = vlanSending = false;
+  vlanDhcpTx = vlanArpTx = false;
+  vlanRxFrames = vlanRxMatching = 0;
+  vlanReportAt = millis();
   dhcpState = DhcpState::Idle;
   dhcpConfigured = false;
   if (read8(COMMON, 0x0039) != 0x04) {
@@ -298,9 +303,24 @@ void applyNetwork(bool useStatic, const NetworkConfig &config, uint16_t vlan) {
   clearAddress();
   makeMac();
   chipWrite(COMMON, 0x0009, mac, 6);
+  Serial.printf("Ethernet mode: %s, %s", useStatic ? "Static" : "DHCP", vlanId ? "Tagged" : "Untagged");
+  if (vlanId) Serial.printf(" VLAN %u", vlanId);
+  Serial.println();
+  if (useStatic) {
+    Serial.print("Configured IPv4: ");
+    printIP(config.ip);
+    Serial.println();
+  }
+  // This firmware uses socket 0 exclusively. Allow it to absorb bursts while
+  // the CPU drains raw Ethernet frames over software SPI.
+  write8(SOCK0, 0x001e, 2);
+  for (uint8_t socket = 1; socket < 8; ++socket) {
+    write8(1 + 4 * socket, 0x001e, vlanId ? 0 : 2);
+  }
   if (vlanId) {
+    write8(SOCK0, 0x001e, 16);
     write8(SOCK0, SN_IR, 0xff);
-    write8(SOCK0, SN_MR, 0x84); // MACRAW with MAC filtering, socket 0.
+    write8(SOCK0, SN_MR, 0x04); // MACRAW; explicit VID and destination checks on RX.
     vlanReady = command(0x01) && read8(SOCK0, SN_SR) == 0x42 &&
                 startTaggedInterface(config, useStatic, mac);
     net.status = vlanReady ? "VLAN: waiting for IP" : "VLAN interface unavailable";
@@ -818,6 +838,43 @@ static void servicePortTest() {
   if (++currentPort == servicePortCount) testingPorts = false;
 }
 
+static unsigned dhcpMessage(const uint8_t *frame, size_t length) {
+  if (length < 14 + 20 + 8 + 240 || frame[12] != 8 || frame[13] != 0 ||
+      (frame[14] >> 4) != 4 || frame[23] != 17) return 0;
+  const size_t udp = 14 + (frame[14] & 15) * 4;
+  if (udp < 34 || length < udp + 8 + 240) return 0;
+  if (frame[udp] || frame[udp + 2] ||
+      !((frame[udp + 1] == 67 && frame[udp + 3] == 68) ||
+        (frame[udp + 1] == 68 && frame[udp + 3] == 67))) return 0;
+  size_t option = udp + 8 + 240;
+  while (option < length) {
+    const unsigned code = frame[option++];
+    if (code == 255) break;
+    if (code == 0) continue;
+    if (option == length) break;
+    const unsigned size = frame[option++];
+    if (option + size > length) break;
+    if (code == 53 && size == 1) return frame[option];
+    option += size;
+  }
+  return 0;
+}
+
+static bool logVlanArp(const char *direction, const uint8_t *frame, size_t length) {
+  if (length < 42 || frame[12] != 8 || frame[13] != 6 || frame[14] != 0 ||
+      frame[15] != 1 || frame[16] != 8 || frame[17] != 0 || frame[18] != 6 || frame[19] != 4) return false;
+  // A scan can emit hundreds of requests. Log only ordinary traffic and gateway ARP.
+  if (arp.scanning && memcmp(frame + 28, net.address.gateway, 4) &&
+      memcmp(frame + 38, net.address.gateway, 4)) return false;
+  Serial.printf("VLAN %u ARP %s op=%u ", vlanId, direction, (frame[20] << 8) | frame[21]);
+  printIP(frame + 28);
+  Serial.print(" -> ");
+  printIP(frame + 38);
+  Serial.printf(" src=%02X:%02X:%02X:%02X:%02X:%02X\n",
+                frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]);
+  return true;
+}
+
 static void serviceVlan() {
   if (!vlanReady) return;
   updateTaggedLink(net.link);
@@ -831,6 +888,11 @@ static void serviceVlan() {
   net.assigned = assigned;
   net.address = address;
   net.status = assigned ? "" : net.link ? "VLAN: waiting for IP" : "VLAN: no link";
+  if (net.link && millis() - vlanReportAt >= 5000) {
+    Serial.printf("VLAN %u RX: %lu frames, %lu matching VLAN\n", vlanId,
+                  static_cast<unsigned long>(vlanRxFrames), static_cast<unsigned long>(vlanRxMatching));
+    vlanReportAt = millis();
+  }
   if (!net.link || read8(SOCK0, SN_CR)) return;
 
   const uint16_t available = stable16(SN_RX_RSR);
@@ -840,12 +902,17 @@ static void serviceVlan() {
     chipRead(SOCK0_RX, ptr, size, 2);
     const uint16_t length = (uint16_t(size[0]) << 8) | size[1];
     if (length >= 2 && length <= available) {
+      ++vlanRxFrames;
       uint8_t *frame = nullptr;
       if (length >= 20 && length <= 1520) {
         chipRead(SOCK0_RX, ptr + 2, header, sizeof(header));
         const uint16_t vid = ((header[14] & 0x0f) << 8) | header[15];
         const bool ipv4 = header[16] == 8 && (header[17] == 0 || header[17] == 6);
-        if (header[12] == 0x81 && header[13] == 0 && vid == vlanId && ipv4) {
+        if (header[12] == 0x81 && header[13] == 0 && vid == vlanId) ++vlanRxMatching;
+        const uint8_t broadcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+        const bool addressedHere = !memcmp(header, mac, sizeof(mac)) ||
+                                   !memcmp(header, broadcast, sizeof(broadcast));
+        if (header[12] == 0x81 && header[13] == 0 && vid == vlanId && ipv4 && addressedHere) {
           frame = static_cast<uint8_t *>(malloc(length - 6));
           if (frame) {
             memcpy(frame, header, 12);
@@ -857,6 +924,10 @@ static void serviceVlan() {
       write16(SOCK0, SN_RX_RD, ptr + length);
       write8(SOCK0, SN_CR, 0x40);
       if (frame) {
+        if (const unsigned message = dhcpMessage(frame, length - 6)) {
+          Serial.printf("VLAN %u DHCP RX message %u\n", vlanId, message);
+        }
+        logVlanArp("RX", frame, length - 6);
         if (arp.scanning && length - 6 >= 42) recordArp(frame);
         inputTaggedFrame(frame, length - 6);
       }
@@ -866,19 +937,28 @@ static void serviceVlan() {
   if (vlanSending) {
     const uint8_t irq = read8(SOCK0, SN_IR);
     if (!(irq & 0x18) && millis() - vlanSentAt < 1000) return;
+    if (vlanDhcpTx) Serial.printf("VLAN %u DHCP TX %s\n", vlanId, irq & 0x10 ? "SEND_OK" : "failed");
+    if (vlanArpTx) Serial.printf("VLAN %u ARP TX %s\n", vlanId, irq & 0x10 ? "SEND_OK" : "failed");
     vlanSending = false;
   }
   static uint8_t frame[1518];
   uint16_t length;
-  if (!peekTaggedFrame(frame, length) || stable16(SN_TX_FSR) < length + 4) return;
+  if (!peekTaggedFrame(frame, length)) return;
+  const uint16_t txLength = max<uint16_t>(length + 4, 64);
+  if (stable16(SN_TX_FSR) < txLength) return;
+  vlanArpTx = logVlanArp("TX", frame, length);
+  const unsigned message = dhcpMessage(frame, length);
+  vlanDhcpTx = message != 0;
+  if (vlanDhcpTx) Serial.printf("VLAN %u DHCP TX message %u\n", vlanId, message);
   memmove(frame + 16, frame + 12, length - 12);
   frame[12] = 0x81;
   frame[13] = 0;
   frame[14] = vlanId >> 8;
   frame[15] = vlanId;
   const uint16_t ptr = read16(SOCK0, SN_TX_WR);
-  chipWrite(SOCK0_TX, ptr, frame, length + 4);
-  write16(SOCK0, SN_TX_WR, ptr + length + 4);
+  memset(frame + length + 4, 0, txLength - length - 4);
+  chipWrite(SOCK0_TX, ptr, frame, txLength);
+  write16(SOCK0, SN_TX_WR, ptr + txLength);
   write8(SOCK0, SN_IR, 0x18);
   write8(SOCK0, SN_CR, 0x20);
   vlanSentAt = millis();
