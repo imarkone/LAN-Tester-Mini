@@ -4,6 +4,7 @@
 // 3.3V=3V3, GND=GND. Leave W5500 5V, RST and INT unconnected.
 #include "NetworkProbe.h"
 #include "TaggedEthernet.h"
+#include "DnsPtr.h"
 
 #include <Arduino.h>
 #include <lwip/sockets.h>
@@ -22,6 +23,7 @@ constexpr uint16_t SN_TX_WR = 0x0024, SN_RX_RSR = 0x0026, SN_RX_RD = 0x0028;
 constexpr uint16_t PACKET_CAPACITY = 576;
 uint8_t packet[PACKET_CAPACITY], mac[6];
 uint32_t xid;
+static uint8_t dhcpDns[4];
 static NetworkState net = {{}, "No IP", false, false, false, false};
 static ArpStats arp = {};
 static bool testingPorts;
@@ -44,10 +46,10 @@ uint8_t transferByte(uint8_t out) {
   uint8_t in = 0;
   for (uint8_t i = 0; i < 8; ++i) {
     digitalWrite(PIN_MOSI, (out & 0x80) ? HIGH : LOW);
-    delayMicroseconds(3);
+    delayMicroseconds(1);
     digitalWrite(PIN_SCK, HIGH);
     in = uint8_t((in << 1) | (digitalRead(PIN_MISO) ? 1 : 0));
-    delayMicroseconds(3);
+    delayMicroseconds(1);
     digitalWrite(PIN_SCK, LOW);
     out <<= 1;
   }
@@ -285,9 +287,12 @@ void setupNetwork() {
 
 void applyNetwork(bool useStatic, const NetworkConfig &config, uint16_t vlan) {
   stopArp();
+  arp = {};
+  arp.status = "Idle";
   stopPortTest();
   stopPing();
   stopTaggedInterface();
+  memset(dhcpDns, 0, sizeof(dhcpDns));
   vlanId = vlan;
   vlanReady = vlanSending = false;
   vlanDhcpTx = vlanArpTx = false;
@@ -392,6 +397,7 @@ static void serviceDhcp() {
     command(0x10);
     dhcpState = DhcpState::Idle;
     dhcpConfigured = setAddress(reply.ip, reply.mask, reply.gateway);
+    memcpy(dhcpDns, reply.dns, sizeof(dhcpDns));
     leaseStarted = millis();
     leaseSeconds = reply.lease;
   }
@@ -743,6 +749,15 @@ static uint8_t portTarget[4], currentPort;
 static uint32_t portStarted;
 static uint16_t sourcePort;
 static PortResult portResults[servicePortCount];
+static char portHostname[254];
+static bool ptrStarted;
+static uint32_t ptrAt;
+static uint8_t ptrQuery[48];
+static size_t ptrQuerySize;
+
+bool portTestRunning() { return testingPorts; }
+
+const char *portHostName() { return portHostname; }
 
 bool startPortTest(const uint8_t *ip) {
   if (!net.assigned || !net.link || pingRunning || testingPorts ||
@@ -751,6 +766,8 @@ bool startPortTest(const uint8_t *ip) {
   memcpy(portTarget, ip, sizeof(portTarget));
   for (auto &result : portResults) result = PortResult::Pending;
   currentPort = 0;
+  portHostname[0] = '\0';
+  ptrStarted = false;
   sourcePort = 49152 + esp_random() % 16384;
   testingPorts = true;
   return true;
@@ -767,7 +784,70 @@ void stopPortTest() {
 
 PortResult portResult(uint8_t index) { return portResults[index]; }
 
+static void servicePortPtr() {
+  // Tagged and static networks use the Ethernet gateway as their local resolver.
+  const uint8_t *dns = dhcpDns[0] ? dhcpDns : net.address.gateway;
+  if (!dns[0]) {
+    stopPortTest();
+    return;
+  }
+  if (!ptrStarted) {
+    ptrStarted = true;
+    ptrAt = millis();
+    ptrQuerySize = makePtrQuery(ptrQuery, static_cast<uint16_t>(esp_random()), portTarget);
+    if (vlanId) {
+      portFd = openTaggedSocket(SOCK_DGRAM, IPPROTO_UDP);
+      const auto peer = endpoint(dns, 53);
+      if (portFd < 0 || connect(portFd, reinterpret_cast<const sockaddr *>(&peer), sizeof(peer)) != 0 ||
+          send(portFd, ptrQuery, ptrQuerySize, 0) != static_cast<int>(ptrQuerySize)) stopPortTest();
+    } else {
+      write8(SOCK0, SN_IR, 0xff);
+      write8(SOCK0, SN_MR, 0x02);
+      write16(SOCK0, SN_PORT, 49152 + esp_random() % 16384);
+      if (!command(0x01) || read8(SOCK0, SN_SR) != 0x22) {
+        stopPortTest();
+        return;
+      }
+      chipWrite(SOCK0, SN_DIPR, dns, 4);
+      write16(SOCK0, SN_DPORT, 53);
+      const uint16_t pos = read16(SOCK0, SN_TX_WR);
+      chipWrite(SOCK0_TX, pos, ptrQuery, ptrQuerySize);
+      write16(SOCK0, SN_TX_WR, pos + ptrQuerySize);
+      write8(SOCK0, SN_CR, 0x20);
+    }
+    return;
+  }
+  if (millis() - ptrAt >= 1500) {
+    stopPortTest();
+    return;
+  }
+  int received = 0;
+  if (vlanId) {
+    received = recv(portFd, packet, sizeof(packet), 0);
+  } else if (!read8(SOCK0, SN_CR) && stable16(SN_RX_RSR) >= 8) {
+    const uint16_t pos = read16(SOCK0, SN_RX_RD);
+    uint8_t header[8];
+    chipRead(SOCK0_RX, pos, header, sizeof(header));
+    const uint16_t size = dnsWord(header, 6);
+    if (uint32_t(size) + sizeof(header) > stable16(SN_RX_RSR)) return;
+    if (size <= sizeof(packet) && !memcmp(header, dns, 4) && dnsWord(header, 4) == 53) {
+      chipRead(SOCK0_RX, pos + sizeof(header), packet, size);
+      received = size;
+    }
+    write16(SOCK0, SN_RX_RD, pos + sizeof(header) + size);
+    write8(SOCK0, SN_CR, 0x40);
+  }
+  if (received > 0 && parsePtrReply(packet, received, ptrQuery, ptrQuerySize,
+                                    portHostname, sizeof(portHostname))) stopPortTest();
+  else portHostname[0] = '\0';
+}
+
 static void servicePortTest() {
+  if (currentPort == servicePortCount) {
+    if (net.link) servicePortPtr();
+    else stopPortTest();
+    return;
+  }
   if (!net.link) {
     for (uint8_t i = currentPort; i < servicePortCount; ++i) portResults[i] = PortResult::Error;
     stopPortTest();
@@ -786,7 +866,7 @@ static void servicePortTest() {
           portStarted = millis();
           result = PortResult::Testing;
           return;
-        } else result = PortResult::Error;
+        } else result = errno == ECONNREFUSED ? PortResult::Closed : PortResult::Error;
       }
     } else {
       fd_set writable;
@@ -808,7 +888,7 @@ static void servicePortTest() {
     }
     if (portFd >= 0) closesocket(portFd);
     portFd = -1;
-    if (++currentPort == servicePortCount) testingPorts = false;
+    ++currentPort;
     return;
   }
   if (result == PortResult::Pending) {
@@ -835,7 +915,7 @@ static void servicePortTest() {
   }
   if (result == PortResult::Open) command(0x08); // Send FIN before releasing the socket.
   command(0x10);
-  if (++currentPort == servicePortCount) testingPorts = false;
+  ++currentPort;
 }
 
 static unsigned dhcpMessage(const uint8_t *frame, size_t length) {

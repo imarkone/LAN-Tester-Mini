@@ -30,7 +30,27 @@ static lv_disp_draw_buf_t draw_buf;
 static lv_color_t *draw_buf_1 = nullptr;
 static lv_disp_drv_t disp_drv;
 static lv_indev_drv_t indev_drv;
+static bool fingerDown, touchDragged;
+static int touchStartX, touchStartY, touchStartPage, swipeDistance;
+static int swipePage = -1;
+static bool swipeFooter;
+static int currentSwipePage(int y);
+static uint32_t lastTouchAt;
 
+static void trackTouch(int x, int y) {
+  if (!fingerDown) {
+    fingerDown = true;
+    touchDragged = false;
+    touchStartX = x;
+    touchStartY = y;
+    touchStartPage = currentSwipePage(y);
+    swipeDistance = 0;
+  }
+  const int dx = x - touchStartX, dy = y - touchStartY;
+  if (abs(dx) >= 8 || abs(dy) >= 8) touchDragged = true;
+  if (abs(dx) > abs(dy) && abs(dx) > abs(swipeDistance)) swipeDistance = dx;
+  lastTouchAt = millis();
+}
 
 static void alignRotatedArea(lv_disp_drv_t *, lv_area_t *area) {
   // The bundled LVGL rotator flushes even-sized chunks.
@@ -58,6 +78,10 @@ static void touch_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
   if (touch_ready) {
     if (!Touch2_Read_Data()) {
       if (touchReadFailures < 3) ++touchReadFailures;
+      if (fingerDown) {
+        data->state = LV_INDEV_STATE_PR;
+        return;
+      }
       data->state = LV_INDEV_STATE_REL;
       return;
     }
@@ -72,6 +96,7 @@ static void touch_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
         touchpad_y[0] = LCD_HEIGHT - 1;
       }
 
+      trackTouch(LCD_HEIGHT - 1 - touchpad_y[0], touchpad_x[0]);
       data->point.x = touchpad_x[0];
       data->point.y = touchpad_y[0];
       data->state = LV_INDEV_STATE_PR;
@@ -79,12 +104,18 @@ static void touch_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
     }
   }
 
+  if (fingerDown && touchStartPage >= 0 && abs(swipeDistance) >= 22) {
+    swipeFooter = touchStartY >= 207;
+    swipePage = constrain(touchStartPage + (swipeDistance < 0 ? 1 : -1), 0, swipeFooter ? 1 : 2);
+  }
+  fingerDown = false;
   data->state = LV_INDEV_STATE_REL;
 }
 
 static Preferences preferences;
 enum Field : uint8_t { BoardIP, Mask, Gateway, PingTarget };
 static void selectField(Field next);
+static uint8_t *editedValue(Field entry);
 static Field field = BoardIP;
 static NetworkConfig saved = {{192, 168, 0, 254}, {255, 255, 255, 0}, {}};
 static NetworkConfig draft;
@@ -92,7 +123,7 @@ static uint8_t target[4] = {192, 168, 1, 1};
 static bool storageReady, staticMode, editingStatic, running;
 static bool replaceDigits = true;
 static uint8_t selectedOctet;
-static lv_obj_t *statusLine, *linkLine, *fieldLabel, *message, *octetButtons[4], *swipeHint;
+static lv_obj_t *statusLine, *linkLine, *fieldLabel, *message, *octetButtons[4][4];
 static lv_obj_t *presets, *digits, *results, *lastResult, *counts, *elapsed;
 static lv_obj_t *dhcpPanel, *dhcpStateLabel;
 static bool staticApplyPending;
@@ -101,6 +132,7 @@ static const char *ipKeys[] = {"1", "2", "3", "\n", "4", "5", "6", "\n",
 static const char *pingKeys[] = {"1", "2", "3", "\n", "4", "5", "6", "\n",
                                  "7", "8", "9", "\n", "0", "NEXT", ""};
 static void applyStaticDraft();
+static lv_obj_t *addressStrip, *pingAddress;
 static lv_obj_t *addressPanel, *arpPanel, *arpProgress, *arpList, *arpIps, *arpMacs;
 static lv_obj_t *portPanel, *portHost, *portMac, *portLabels[servicePortCount];
 static constexpr int arpLineSpace = 14;
@@ -135,7 +167,7 @@ static lv_obj_t *makeLabel(lv_obj_t *parent, const char *text, int x, int y,
   return obj;
 }
 
-static void buttonClickSound(lv_event_t *) { requestTouchClick(); }
+static void buttonClickSound(lv_event_t *) { if (!touchDragged) requestTouchClick(); }
 
 static lv_obj_t *makeButton(lv_obj_t *parent, const char *text, int x, int y, int w, int h,
                             lv_event_cb_t callback, void *data, const lv_font_t *font) {
@@ -150,8 +182,8 @@ static lv_obj_t *makeButton(lv_obj_t *parent, const char *text, int x, int y, in
   return obj;
 }
 
-static uint8_t *editedValue() {
-  switch (field) {
+static uint8_t *editedValue(Field entry) {
+  switch (entry) {
     case Mask: return draft.mask;
     case Gateway: return draft.gateway;
     case PingTarget: return target;
@@ -160,19 +192,29 @@ static uint8_t *editedValue() {
 }
 
 static void refreshEditor() {
-  static const char *names[] = {"", "MASK", "GW", "PING TARGET"};
+  static const char *names[] = {"IP", "MASK", "GW", "PING TARGET"};
   setLabel(fieldLabel, field == BoardIP && editingStatic ? "STATIC" : names[field]);
-  if (field != PingTarget && editingStatic) lv_obj_clear_flag(swipeHint, LV_OBJ_FLAG_HIDDEN);
-  else lv_obj_add_flag(swipeHint, LV_OBJ_FLAG_HIDDEN);
+  if (field == PingTarget) {
+    lv_obj_add_flag(addressStrip, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(pingAddress, LV_OBJ_FLAG_HIDDEN);
+  } else {
+    lv_obj_clear_flag(addressStrip, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(pingAddress, LV_OBJ_FLAG_HIDDEN);
+  }
   const auto &net = networkState();
-  const bool viewingDhcp = field == BoardIP && !editingStatic;
-  const uint8_t *value = viewingDhcp ? net.address.ip : editedValue();
-  for (uint8_t i = 0; i < 4; ++i) {
-    char number[4];
-    snprintf(number, sizeof(number), "%u", value[i]);
-    setLabel(lv_obj_get_child(octetButtons[i], 0), number);
-    lv_obj_set_style_bg_color(octetButtons[i],
-                             lv_color_hex(!running && i == selectedOctet ? selected : control), 0);
+  for (uint8_t entry = BoardIP; entry <= PingTarget; ++entry) {
+    const uint8_t *value = editedValue(static_cast<Field>(entry));
+    if (entry != PingTarget && !editingStatic) {
+      value = entry == Mask ? net.address.mask : entry == Gateway ? net.address.gateway : net.address.ip;
+    }
+    for (uint8_t i = 0; i < 4; ++i) {
+      auto *button = octetButtons[entry][i];
+      char number[4];
+      snprintf(number, sizeof(number), "%u", value[i]);
+      setLabel(lv_obj_get_child(button, 0), number);
+      const auto color = lv_color_hex(!running && field == entry && i == selectedOctet ? selected : control);
+      if (lv_obj_get_style_bg_color(button, 0).full != color.full) lv_obj_set_style_bg_color(button, color, 0);
+    }
   }
 }
 
@@ -186,6 +228,28 @@ static void selectField(Field next) {
     lv_btnmatrix_set_map(digits, map);
     lv_btnmatrix_set_btn_ctrl_all(digits, LV_BTNMATRIX_CTRL_CLICK_TRIG | LV_BTNMATRIX_CTRL_NO_REPEAT);
   }
+  refreshEditor();
+  if (field != PingTarget) lv_obj_scroll_to_x(addressStrip, 320 * field, LV_ANIM_OFF);
+}
+
+static int currentSwipePage(int y) {
+  if (y >= 207 && !running && !viewingArp && !viewingPorts) {
+    return constrain((lv_obj_get_scroll_x(footerStrip) + 160) / 320, 0, 1);
+  }
+  if (y >= 32 && y < 69 && field != PingTarget && !managementView && !viewingArp && !viewingPorts) {
+    return constrain((lv_obj_get_scroll_x(addressStrip) + 160) / 320, 0, 2);
+  }
+  return -1;
+}
+
+static void addressScrollEnded(lv_event_t *) {
+  if (field == PingTarget) return;
+  const int page = constrain((lv_obj_get_scroll_x(addressStrip) + 160) / 320, 0, 2);
+  if (page == field) return;
+  field = static_cast<Field>(page);
+  selectedOctet = 0;
+  replaceDigits = true;
+  setLabel(message, "");
   refreshEditor();
 }
 
@@ -230,6 +294,7 @@ static void showArp(bool active) {
 }
 
 static void selectOctet(lv_event_t *event) {
+  if (touchDragged) return;
   if (running || (field != PingTarget && !editingStatic)) return;
   selectedOctet = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)));
   replaceDigits = true;
@@ -238,6 +303,7 @@ static void selectOctet(lv_event_t *event) {
 }
 
 static void editOctet(lv_event_t *event) {
+  if (touchDragged) return;
   if (running || (field != PingTarget && !editingStatic)) return;
   lv_obj_t *matrix = lv_event_get_target(event);
   const bool preset = matrix == presets;
@@ -247,7 +313,7 @@ static void editOctet(lv_event_t *event) {
     applyStaticDraft();
     return;
   }
-  uint8_t &octet = editedValue()[selectedOctet];
+  uint8_t &octet = editedValue(field)[selectedOctet];
   if (strcmp(key, "NEXT") == 0) {
     selectedOctet = (selectedOctet + 1) % 4;
     replaceDigits = true;
@@ -269,16 +335,6 @@ static void editOctet(lv_event_t *event) {
   setLabel(message, "");
   requestTouchClick();
   refreshEditor();
-}
-
-static void swipeAddress(lv_event_t *) {
-  if (running || field == PingTarget || !editingStatic) return;
-  lv_indev_t *input = lv_indev_get_act();
-  const lv_dir_t direction = lv_indev_get_gesture_dir(input);
-  if (direction == LV_DIR_LEFT || direction == LV_DIR_RIGHT) {
-    lv_indev_wait_release(input);
-    selectField(static_cast<Field>((field + (direction == LV_DIR_LEFT ? 1 : 2)) % 3));
-  }
 }
 
 static uint32_t packed(const uint8_t *bytes) {
@@ -351,7 +407,8 @@ static void serviceManagement() {
       if (field != PingTarget) selectField(BoardIP);
       if (staticMode && !savedVlan && !networkState().assigned) error = networkState().status;
     }
-    const EthernetSettings snapshot{saved, networkState().address, staticMode, savedVlan};
+    const auto &net = networkState();
+    const EthernetSettings snapshot{saved, net.address, staticMode, savedVlan, net.assigned, net.link, net.status};
     publishEthernet(snapshot);
     completeEthernetRequest(error);
   }
@@ -363,6 +420,7 @@ static void closeManagement() {
 }
 
 static void managementClick(lv_event_t *event) {
+  if (touchDragged) return;
   if (running || viewingArp || viewingPorts) return;
   const auto action = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
   if (action == 0) {
@@ -429,6 +487,21 @@ static void hotspotClick(lv_event_t *) {
   if (managementStarted && managementView == 1) toggleSetupHotspot();
 }
 
+static uint8_t selectedPortHost[4];
+static bool showPortHost(const ArpEntry &entry) {
+  if (!startPortTest(entry.ip)) return false;
+  memcpy(selectedPortHost, entry.ip, sizeof(selectedPortHost));
+  const auto &ip = entry.ip;
+  const auto &mac = entry.mac;
+  lv_label_set_text_fmt(portHost, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+  lv_label_set_text_fmt(portMac, "%02X:%02X:%02X:%02X:%02X:%02X",
+                        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  viewingPorts = true;
+  lv_obj_add_flag(arpPanel, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_clear_flag(portPanel, LV_OBJ_FLAG_HIDDEN);
+  return true;
+}
+
 static void selectArpHost(lv_event_t *) {
   if (viewingPorts) return;
   lv_point_t point;
@@ -440,23 +513,16 @@ static void selectArpHost(lv_event_t *) {
   const unsigned index = offset / (lv_font_montserrat_14.line_height + arpLineSpace);
   if (index >= arpShown) return;
   const auto &entry = arpEntry(index);
-  if (!startPortTest(entry.ip)) {
+  if (!showPortHost(entry)) {
     setLabel(arpProgress, "TCP test unavailable");
     requestTouchError();
     return;
   }
   requestTouchClick();
-  const auto &ip = entry.ip;
-  const auto &mac = entry.mac;
-  lv_label_set_text_fmt(portHost, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
-  lv_label_set_text_fmt(portMac, "%02X:%02X:%02X:%02X:%02X:%02X",
-                        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-  viewingPorts = true;
-  lv_obj_add_flag(arpPanel, LV_OBJ_FLAG_HIDDEN);
-  lv_obj_clear_flag(portPanel, LV_OBJ_FLAG_HIDDEN);
 }
 
 static void footerClick(lv_event_t *event) {
+  if (touchDragged) return;
   const auto action = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
   closeManagement();
   if (viewingPorts) {
@@ -576,19 +642,39 @@ static void createEditor() {
   lv_obj_clear_flag(address, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_GESTURE_BUBBLE);
   lv_obj_set_pos(address, 0, 32);
   lv_obj_set_size(address, 320, 37);
-  lv_obj_add_event_cb(address, swipeAddress, LV_EVENT_GESTURE, nullptr);
-  swipeHint = lv_obj_create(address);
-  lv_obj_remove_style_all(swipeHint);
-  lv_obj_clear_flag(swipeHint, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_set_pos(swipeHint, 316, 5);
-  lv_obj_set_size(swipeHint, 3, 27);
-  lv_obj_set_style_bg_color(swipeHint, lv_color_hex(0xFFA545), 0);
-  lv_obj_set_style_bg_opa(swipeHint, LV_OPA_COVER, 0);
-  for (uint8_t i = 0; i < 4; ++i) {
-    octetButtons[i] = makeButton(address, "", 3 + 80 * i, 0, 69, 37, selectOctet,
-                                  reinterpret_cast<void *>(static_cast<uintptr_t>(i)),
-                                  &lv_font_montserrat_28);
-    if (i < 3) makeLabel(address, ".", 73 + 80 * i, 5, &lv_font_montserrat_28);
+  addressStrip = lv_obj_create(address);
+  lv_obj_remove_style_all(addressStrip);
+  lv_obj_set_size(addressStrip, 320, 37);
+  lv_obj_set_scroll_dir(addressStrip, LV_DIR_HOR);
+  lv_obj_set_scroll_snap_x(addressStrip, LV_SCROLL_SNAP_START);
+  lv_obj_set_scrollbar_mode(addressStrip, LV_SCROLLBAR_MODE_OFF);
+  lv_obj_add_flag(addressStrip, LV_OBJ_FLAG_SCROLL_ONE);
+  lv_obj_clear_flag(addressStrip, LV_OBJ_FLAG_SCROLL_ELASTIC | LV_OBJ_FLAG_SCROLL_MOMENTUM);
+  lv_obj_add_event_cb(addressStrip, addressScrollEnded, LV_EVENT_SCROLL_END, nullptr);
+  for (uint8_t entry = BoardIP; entry <= PingTarget; ++entry) {
+    const bool ping = entry == PingTarget;
+    lv_obj_t *page = lv_obj_create(ping ? address : addressStrip);
+    if (ping) pingAddress = page;
+    lv_obj_remove_style_all(page);
+    lv_obj_set_pos(page, ping ? 0 : 320 * entry, 0);
+    lv_obj_set_size(page, 320, 37);
+    lv_obj_clear_flag(page, LV_OBJ_FLAG_SCROLLABLE);
+    if (!ping) lv_obj_add_flag(page, LV_OBJ_FLAG_SNAPPABLE);
+    for (uint8_t i = 0; i < 4; ++i) {
+      octetButtons[entry][i] = makeButton(page, "", 3 + 80 * i, 0, 69, 37, selectOctet,
+                                         reinterpret_cast<void *>(static_cast<uintptr_t>(i)),
+                                         &lv_font_montserrat_28);
+      if (i < 3) makeLabel(page, ".", 73 + 80 * i, 5, &lv_font_montserrat_28);
+    }
+    if (!ping) {
+      lv_obj_t *mark = lv_obj_create(page);
+      lv_obj_remove_style_all(mark);
+      lv_obj_clear_flag(mark, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+      lv_obj_set_pos(mark, entry == Gateway ? 0 : 317, 5);
+      lv_obj_set_size(mark, 3, 27);
+      lv_obj_set_style_bg_color(mark, lv_color_hex(0xFFA545), 0);
+      lv_obj_set_style_bg_opa(mark, LV_OPA_COVER, 0);
+    }
   }
 
   static const char *quick[] = {"192", "168", "255", "10", "<", ""};
@@ -661,6 +747,7 @@ static void createEditor() {
   lv_obj_set_scroll_snap_x(footerStrip, LV_SCROLL_SNAP_START);
   lv_obj_set_scrollbar_mode(footerStrip, LV_SCROLLBAR_MODE_OFF);
   lv_obj_add_flag(footerStrip, LV_OBJ_FLAG_SCROLL_ONE);
+  lv_obj_clear_flag(footerStrip, LV_OBJ_FLAG_SCROLL_ELASTIC | LV_OBJ_FLAG_SCROLL_MOMENTUM);
   auto makePage = [](int x) {
     lv_obj_t *page = lv_obj_create(footerStrip);
     lv_obj_remove_style_all(page);
@@ -823,7 +910,7 @@ static void refreshScreen() {
   const auto &m = net.address.mask;
   const auto &g = net.address.gateway;
   char line[80];
-  const bool showDhcp = !managementView && field == BoardIP && !editingStatic && !viewingArp;
+  const bool showDhcp = !managementView && field != PingTarget && !editingStatic && !viewingArp;
   const bool showKeys = !running && !viewingArp && (field == PingTarget || editingStatic);
   for (auto *keypad : {presets, digits}) {
     if (showKeys) lv_obj_clear_flag(keypad, LV_OBJ_FLAG_HIDDEN);
@@ -852,7 +939,7 @@ static void refreshScreen() {
   snprintf(line, sizeof(line), "Mask %u.%u.%u.%u   GW %u.%u.%u.%u",
            m[0], m[1], m[2], m[3], g[0], g[1], g[2], g[3]);
   setLabel(statusLine, line);
-  if (field == BoardIP && !editingStatic) {
+  if (field != PingTarget && !editingStatic) {
     refreshEditor();
   }
   if (!viewingArp && lv_label_get_text(message)[0]) lv_obj_add_flag(statusLine, LV_OBJ_FLAG_HIDDEN);
@@ -860,11 +947,15 @@ static void refreshScreen() {
   const bool pingFooter = field == PingTarget || viewingArp || viewingPorts;
   if (pingFooter) lv_obj_clear_flag(footer[1], LV_OBJ_FLAG_HIDDEN);
   else lv_obj_add_flag(footer[1], LV_OBJ_FLAG_HIDDEN);
-  lv_obj_set_width(footer[0], pingFooter ? 64 : 104);
-  lv_obj_set_x(footer[2], pingFooter ? 170 : 106);
-  lv_obj_set_width(footer[2], pingFooter ? 74 : 104);
-  lv_obj_set_x(footer[3], pingFooter ? 246 : 212);
-  lv_obj_set_width(footer[3], pingFooter ? 69 : 103);
+  static int previousFooterLayout = -1;
+  if (previousFooterLayout != pingFooter) {
+    previousFooterLayout = pingFooter;
+    lv_obj_set_width(footer[0], pingFooter ? 64 : 104);
+    lv_obj_set_x(footer[2], pingFooter ? 170 : 106);
+    lv_obj_set_width(footer[2], pingFooter ? 74 : 104);
+    lv_obj_set_x(footer[3], pingFooter ? 246 : 212);
+    lv_obj_set_width(footer[3], pingFooter ? 69 : 103);
+  }
   setLabel(lv_obj_get_child(footer[1], 0), viewingPorts ? "BACK" : running || viewingArp ? "CANCEL" : "START");
   setLabel(lv_obj_get_child(footer[2], 0), field == PingTarget ? "ARP" : editingStatic ? "DHCP OFF" : "DHCP ON");
   lv_obj_set_style_bg_color(footer[3], lv_color_hex(field == PingTarget ? selected : control), 0);
@@ -977,7 +1068,9 @@ static void setupDisplay()
   lv_indev_drv_init(&indev_drv);
   indev_drv.type = LV_INDEV_TYPE_POINTER;
   indev_drv.read_cb = touch_read;
+  indev_drv.scroll_limit = 8;
   lv_indev_drv_register(&indev_drv);
+  lv_timer_set_period(indev_drv.read_timer, 12);
 
   createEditor();
   lv_refr_now(NULL);
@@ -992,8 +1085,14 @@ static void serviceDisplay()
   lv_tick_inc(now - previous);
   previous = now;
   lv_timer_handler();
+  if (swipePage >= 0) {
+    auto *strip = swipeFooter ? footerStrip : addressStrip;
+    lv_obj_scroll_to_x(strip, 320 * swipePage, LV_ANIM_ON);
+    swipePage = -1;
+  }
   if ((!touch_ready || touchReadFailures >= 3) && now - lastTouchRecovery >= 2000) {
     lastTouchRecovery = now;
+    fingerDown = false;
     touch_ready = TOUCH2_Init();
     touchReadFailures = 0;
   }
@@ -1008,20 +1107,83 @@ void setup() {
   managementStarted = setupManagement();
 }
 
+static const char *applyDiagnosticRequest(const DiagnosticRequest &request) {
+  if (request.action == DiagnosticAction::Cancel) {
+    closeManagement();
+    if (viewingPorts) {
+      stopPortTest();
+      viewingPorts = false;
+      lv_obj_add_flag(portPanel, LV_OBJ_FLAG_HIDDEN);
+      lv_obj_clear_flag(arpPanel, LV_OBJ_FLAG_HIDDEN);
+    } else if (viewingArp) {
+      stopArp();
+      showArp(false);
+    } else if (running) {
+      stopPing();
+      showRunning(false);
+    }
+    return nullptr;
+  }
+  if (running || portTestRunning()) return "Stop the active diagnostic first.";
+  if (viewingPorts && request.action != DiagnosticAction::Ports) {
+    viewingPorts = false;
+    lv_obj_add_flag(portPanel, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(arpPanel, LV_OBJ_FLAG_HIDDEN);
+  }
+  if (request.action == DiagnosticAction::Ports) {
+    for (uint16_t i = 0; i < arpStats().count; ++i) {
+      const auto &entry = arpEntry(i);
+      if (memcmp(entry.ip, request.ip, sizeof(entry.ip))) continue;
+      if (!viewingArp) {
+        closeManagement();
+        lv_obj_scroll_to_x(footerStrip, 0, LV_ANIM_OFF);
+        selectField(PingTarget);
+        showArp(true);
+      }
+      return showPortHost(entry) ? nullptr : "TCP test unavailable.";
+    }
+    return "Run ARP and select a discovered host.";
+  }
+  if (viewingArp) {
+    if (arpStats().scanning) return "Stop the active ARP scan first.";
+    showArp(false);
+  }
+  if (request.action == DiagnosticAction::Ping) {
+    if (!startPing(request.ip)) return "Check Ethernet link and IP.";
+    closeManagement();
+    lv_obj_scroll_to_x(footerStrip, 0, LV_ANIM_OFF);
+    selectField(PingTarget);
+    memcpy(target, request.ip, sizeof(target));
+    showRunning(true);
+  } else {
+    if (!startArp()) return "Check Ethernet link, IP and mask.";
+    closeManagement();
+    lv_obj_scroll_to_x(footerStrip, 0, LV_ANIM_OFF);
+    selectField(PingTarget);
+    showArp(true);
+  }
+  return nullptr;
+}
+
 void loop() {
   serviceDisplay();
   serviceNetwork();
   serviceManagement();
+  DiagnosticRequest request;
+  const bool webAction = managementStarted && readDiagnosticRequest(request);
+  const char *webError = webAction ? applyDiagnosticRequest(request) : nullptr;
   static uint32_t refreshed;
-  if (millis() - refreshed >= 100) {
+  if (webAction || millis() - refreshed >= 100) {
     if (managementStarted) {
-      const EthernetSettings snapshot{saved, networkState().address, staticMode, savedVlan};
+      const auto &net = networkState();
+      const EthernetSettings snapshot{saved, net.address, staticMode, savedVlan, net.assigned, net.link, net.status};
       publishEthernet(snapshot);
       static uint32_t diagnosticAt;
-      if (!diagnosticAt || millis() - diagnosticAt >= 1000) {
+      if (webAction || !diagnosticAt || millis() - diagnosticAt >= 1000) {
         static DiagnosticSnapshot diagnostic;
         static uint32_t sampled;
-        if (!sampled || (!running && !arpStats().scanning && millis() - sampled >= 4000)) {
+        if (!fingerDown && millis() - lastTouchAt >= 250 &&
+            (!sampled || (!running && !arpStats().scanning && millis() - sampled >= 4000))) {
           float value;
           uint16_t raw;
           batteryVoltage = Board_ReadBatteryVoltage(value, raw) && value >= 2.0f ? value : NAN;
@@ -1035,6 +1197,11 @@ void loop() {
         diagnostic.ambient = ambientTemperature;
         memcpy(diagnostic.target, target, 4);
         for (uint16_t i = 0; i < diagnostic.discovery.count; ++i) diagnostic.arp[i] = arpEntry(i);
+        diagnostic.showPorts = viewingPorts;
+        diagnostic.portsRunning = portTestRunning();
+        strlcpy(diagnostic.portHostname, portHostName(), sizeof(diagnostic.portHostname));
+        memcpy(diagnostic.portTarget, selectedPortHost, sizeof(selectedPortHost));
+        for (uint8_t i = 0; i < servicePortCount; ++i) diagnostic.ports[i] = portResult(i);
         publishDiagnostics(diagnostic);
         diagnosticAt = millis();
       }
@@ -1042,6 +1209,7 @@ void loop() {
     refreshScreen();
     refreshed = millis();
   }
+  if (webAction) completeDiagnosticRequest(webError);
   serviceTouchSound();
-  delay(5);
+  delay(2);
 }

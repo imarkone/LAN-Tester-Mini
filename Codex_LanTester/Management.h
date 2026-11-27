@@ -17,9 +17,24 @@ struct EthernetSettings {
   NetworkConfig config, active;
   bool useStatic;
   uint16_t vlan;
+  bool assigned, link;
+  const char *status;
 };
 
+enum class DiagnosticAction : uint8_t { Ping, Arp, Ports, Cancel };
+struct DiagnosticRequest {
+  DiagnosticAction action;
+  uint8_t ip[4];
+};
+
+bool readDiagnosticRequest(DiagnosticRequest &request);
+void completeDiagnosticRequest(const char *error);
+
 struct DiagnosticSnapshot {
+  uint8_t portTarget[4];
+  char portHostname[254];
+  PortResult ports[servicePortCount];
+  bool showPorts, portsRunning;
   ArpEntry arp[arpCapacity];
   ArpStats discovery;
   PingStats ping;

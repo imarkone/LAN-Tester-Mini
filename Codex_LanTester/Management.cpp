@@ -6,6 +6,7 @@
 #include <esp_heap_caps.h>
 #include <esp_random.h>
 
+static QueueHandle_t diagnosticRequests, diagnosticResults;
 static QueueHandle_t radioCommands, radioState, ethernetState, ethernetRequests, ethernetResults, diagnostics;
 static const char realm[] = "LAN Tester Mini";
 static const IPAddress hotspotIp{10, 10, 34, 1};
@@ -120,18 +121,47 @@ static const char pageStart[] PROGMEM =
   "small{color:#b5c6d6}</style><h1>LAN Tester Mini</h1>"
   "<nav><a href='/'>IP / VLAN</a><a href='/results'>ARP / PING / INFO</a></nav>";
 
+static const char livePage[] PROGMEM = R"HTML(
+<script>
+(async function refresh() {
+  const region = document.getElementById('live');
+  try {
+    if (!region.contains(document.activeElement)) {
+      const response = await fetch(location.pathname + '?live=1', {cache:'no-store'});
+      if (response.ok && !region.contains(document.activeElement)) {
+        const html = await response.text();
+        if (!region.contains(document.activeElement) && region.dataset.last !== html) {
+          region.innerHTML = html;
+          region.dataset.last = html;
+        }
+      }
+    }
+  } catch (_) {}
+  setTimeout(refresh, 1250);
+})();
+</script></html>)HTML";
+
+static String activeEthernet(const EthernetSettings &net) {
+  if (net.assigned) {
+    return "<p>Active Ethernet IP: " + formatIp(net.active.ip) + " &middot; Mask: " +
+           formatIp(net.active.mask) + " &middot; GW: " + formatIp(net.active.gateway) + "</p>";
+  }
+  const char *status = net.status && net.status[0] ? net.status : net.link ? "Waiting for IP" : "Waiting for link";
+  return "<p>Ethernet: " + String(status) + "</p>";
+}
+
 static void page() {
   if (!authorized()) return;
   EthernetSettings net{};
   xQueuePeek(ethernetState, &net, 0);
+  if (server.arg("live") == "1") {
+    server.send(200, "text/html; charset=utf-8", activeEthernet(net));
+    return;
+  }
   String html = FPSTR(pageStart);
-  html += F("<p>Active Ethernet IP: ");
-  html += formatIp(net.active.ip);
-  html += F(" &middot; Mask: ");
-  html += formatIp(net.active.mask);
-  html += F(" &middot; GW: ");
-  html += formatIp(net.active.gateway);
-  html += F("</p><form method='post' action='/ethernet'><fieldset><legend>W5500 Ethernet</legend>"
+  html += F("<main id='live'>");
+  html += activeEthernet(net);
+  html += F("</main><form method='post' action='/ethernet'><fieldset><legend>W5500 Ethernet</legend>"
             "<input type='hidden' name='csrf' value='");
   html += csrf;
   html += F("'><label>Mode <select name='mode'><option value='dhcp'");
@@ -158,8 +188,50 @@ static void page() {
               "<label>Password <input name='password' type='password' maxlength='63'></label>"
               "<button>Save &amp; Connect</button></fieldset></form>");
   }
-  html += F("</html>");
+  html += FPSTR(livePage);
   server.send(200, "text/html; charset=utf-8", html);
+}
+
+static String diagnosticForm(const char *action, const char *caption, const String &ip = "", bool editable = false) {
+  String form = F("<form method='post' action='/diagnostics'><input type='hidden' name='csrf' value='");
+  form += csrf;
+  form += "'><input type='hidden' name='action' value='" + String(action) + "'>";
+  if (editable) form += "<input name='ip' aria-label='Ping target' maxlength='15' required value='" + ip + "'>";
+  else if (ip.length()) form += "<input type='hidden' name='ip' value='" + ip + "'>";
+  return form + "<button>" + caption + "</button></form>";
+}
+
+static void changeDiagnostic() {
+  if (!postAuthorized()) return;
+  const String action = server.arg("action");
+  DiagnosticRequest request{};
+  if (action == "ping") request.action = DiagnosticAction::Ping;
+  else if (action == "arp") request.action = DiagnosticAction::Arp;
+  else if (action == "ports") request.action = DiagnosticAction::Ports;
+  else if (action == "cancel") request.action = DiagnosticAction::Cancel;
+  else {
+    server.send(400, "text/plain", "Unknown diagnostic.");
+    return;
+  }
+  if ((request.action == DiagnosticAction::Ping || request.action == DiagnosticAction::Ports) &&
+      (!parseIPv4(server.arg("ip"), request.ip) || !request.ip[0] || request.ip[0] == 127 || request.ip[0] >= 224)) {
+    server.send(400, "text/plain", "Enter a valid IPv4 target.");
+    return;
+  }
+  xQueueReset(diagnosticResults);
+  if (xQueueSend(diagnosticRequests, &request, 0) != pdTRUE) {
+    server.send(409, "text/plain", "A diagnostic request is pending.");
+    return;
+  }
+  const char *error = nullptr;
+  if (xQueueReceive(diagnosticResults, &error, pdMS_TO_TICKS(4000)) != pdTRUE) {
+    server.send(503, "text/plain", "Diagnostic response timed out.");
+  } else if (error) {
+    server.send(409, "text/plain", error);
+  } else {
+    server.sendHeader("Location", "/results");
+    server.send(303, "text/plain", "");
+  }
 }
 
 static void resultsPage() {
@@ -168,7 +240,11 @@ static void resultsPage() {
   xQueuePeek(diagnostics, &data, 0);
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200, "text/html; charset=utf-8", "");
-  server.sendContent_P(pageStart);
+  const bool fragment = server.arg("live") == "1";
+  if (!fragment) {
+    server.sendContent_P(pageStart);
+    server.sendContent(F("<main id='live'>"));
+  }
   String section = F("<h2>PING</h2><p>Target ");
   section += formatIp(data.target);
   section += data.pingRunning ? F(" &middot; Running") : F(" &middot; Stopped");
@@ -178,7 +254,23 @@ static void resultsPage() {
     section += data.ping.timeout ? String(F("<br>Last: Timeout")) :
                                    "<br>Last: " + String(data.ping.lastMs) + " ms";
   }
-  section += F("</p><h2>INFO</h2><p>Firmware ");
+  section += F("</p>");
+  if (data.pingRunning || data.discovery.scanning || data.showPorts) section += diagnosticForm("cancel", "CANCEL");
+  if (!data.pingRunning && !data.discovery.scanning && !data.portsRunning) {
+    section += diagnosticForm("ping", "START PING", formatIp(data.target), true);
+    section += diagnosticForm("arp", "START ARP");
+  }
+  if (data.showPorts) {
+    static const char *states[] = {"PENDING", "TESTING", "OPEN", "CLOSED", "TIMEOUT", "ERROR"};
+    section += "<h2>TCP ports</h2><p>" + formatIp(data.portTarget);
+    if (data.portHostname[0]) section += "<br>DNS name: " + String(data.portHostname);
+    section += F("</p><ul>");
+    for (uint8_t i = 0; i < servicePortCount; ++i) {
+      section += "<li>" + String(servicePorts[i]) + " " + states[static_cast<uint8_t>(data.ports[i])] + "</li>";
+    }
+    section += F("</ul>");
+  }
+  section += F("<h2>INFO</h2><p>Firmware ");
   section += firmwareVersion;
   section += F("<br>");
   if (WiFi.status() == WL_CONNECTED) {
@@ -187,18 +279,27 @@ static void resultsPage() {
   section += "Battery: " + (isfinite(data.battery) ? String(data.battery, 2) + " V" : String("Unavailable"));
   section += "<br>Ambient: " + (isfinite(data.ambient) ? String(data.ambient, 1) + " C" : String("Unavailable"));
   section += F("</p><h2>ARP</h2><p>");
+  if (data.discovery.scanning) {
+    section += "Scanning " + String(data.discovery.sent) + "/" + String(data.discovery.total) + " &middot; ";
+  }
   section += String(data.discovery.count) + (data.discovery.listFull ? "+" : "") + " found";
-  section += F("</p><table><thead><tr><th>IP</th><th>MAC</th></tr></thead><tbody>");
+  section += F("</p><table><thead><tr><th>IP</th><th>MAC</th><th>TCP</th></tr></thead><tbody>");
   server.sendContent(section);
   for (uint16_t i = 0; i < data.discovery.count; ++i) {
     const auto &entry = data.arp[i];
     const auto &m = entry.mac;
-    char row[90];
-    snprintf(row, sizeof(row), "<tr><td>%s</td><td>%02X:%02X:%02X:%02X:%02X:%02X</td></tr>",
+    char row[100];
+    snprintf(row, sizeof(row), "<tr><td>%s</td><td>%02X:%02X:%02X:%02X:%02X:%02X</td><td>",
              formatIp(entry.ip).c_str(), m[0], m[1], m[2], m[3], m[4], m[5]);
     server.sendContent(row);
+    if (!data.pingRunning && !data.portsRunning) server.sendContent(diagnosticForm("ports", "CHECK PORTS", formatIp(entry.ip)));
+    server.sendContent(F("</td></tr>"));
   }
-  server.sendContent(F("</tbody></table><p><a href='/results'>Refresh</a></p></html>"));
+  server.sendContent(F("</tbody></table>"));
+  if (!fragment) {
+    server.sendContent(F("</main><p><a href='/results'>Refresh</a></p>"));
+    server.sendContent_P(livePage);
+  }
   server.sendContent("");
 }
 
@@ -305,6 +406,7 @@ static void managementTask(void *) {
   snprintf(hotspot, sizeof(hotspot), "LAN-Tester-%04X", static_cast<unsigned>(ESP.getEfuseMac() & 0xffff));
   server.on("/", HTTP_GET, page);
   server.on("/results", HTTP_GET, resultsPage);
+  server.on("/diagnostics", HTTP_POST, changeDiagnostic);
   server.on("/ethernet", HTTP_POST, changeEthernet);
   server.on("/wifi", HTTP_POST, changeWifi);
   connectStation();
@@ -356,7 +458,9 @@ bool setupManagement() {
   ethernetRequests = xQueueCreate(1, sizeof(EthernetSettings));
   ethernetResults = xQueueCreate(1, sizeof(const char *));
   diagnostics = xQueueCreate(1, sizeof(DiagnosticSnapshot));
-  return radioCommands && radioState && ethernetState && ethernetRequests && ethernetResults && diagnostics &&
+  diagnosticRequests = xQueueCreate(1, sizeof(DiagnosticRequest));
+  diagnosticResults = xQueueCreate(1, sizeof(const char *));
+  return diagnosticRequests && diagnosticResults && radioCommands && radioState && ethernetState && ethernetRequests && ethernetResults && diagnostics &&
          xTaskCreate(managementTask, "management", 8192, nullptr, 1, nullptr) == pdPASS;
 }
 
@@ -370,3 +474,6 @@ void publishEthernet(const EthernetSettings &state) { xQueueOverwrite(ethernetSt
 bool readEthernetRequest(EthernetSettings &request) { return xQueueReceive(ethernetRequests, &request, 0) == pdTRUE; }
 void completeEthernetRequest(const char *error) { xQueueOverwrite(ethernetResults, &error); }
 void publishDiagnostics(const DiagnosticSnapshot &snapshot) { xQueueOverwrite(diagnostics, &snapshot); }
+
+bool readDiagnosticRequest(DiagnosticRequest &request) { return xQueueReceive(diagnosticRequests, &request, 0) == pdTRUE; }
+void completeDiagnosticRequest(const char *error) { xQueueOverwrite(diagnosticResults, &error); }

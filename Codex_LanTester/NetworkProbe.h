@@ -49,3 +49,6 @@ constexpr uint8_t servicePortCount = sizeof(servicePorts) / sizeof(servicePorts[
 bool startPortTest(const uint8_t *ip);
 void stopPortTest();
 PortResult portResult(uint8_t index);
+const char *portHostName();
+
+bool portTestRunning();
