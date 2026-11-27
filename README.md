@@ -38,8 +38,8 @@ arduino-cli compile --fqbn esp32:esp32:esp32c5:CDCOnBoot=cdc,PartitionScheme=no_
 ## Wi-Fi management
 
 1. Swipe the bottom row left from the orange marker to reveal **WI-FI**, **WEB**, and **INFO**.
-2. Under **WI-FI**, tap **START SETUP AP**. The screen shows the hotspot name. **WEB** shows the setup URL and the generated password, which is also the hotspot password.
-3. Join the hotspot from a phone or laptop and open `http://192.168.4.1/`. Log in as `admin` with the password shown under **WEB**.
+2. Under **WI-FI**, tap **START SETUP AP**. The screen shows the hotspot name. **WEB** shows the setup URL and the generated 13-character password, which is also the hotspot password.
+3. Join the hotspot from a phone or laptop and open `http://10.10.34.1/`. Log in as `foton` with the password shown under **WEB**. If the hotspot was saved on your phone from an earlier firmware version, forget it and reconnect with the new password.
 4. To enable remote management, enter the management Wi-Fi SSID and password in the setup page. After the tester connects, **WEB** shows its Wi-Fi address. Join the management network, open that address, and use **W5500 Ethernet** to save and apply changes. Turn off the setup hotspot once it is no longer needed.
 
 The web server runs over the ESP32 Wi-Fi interface. Ethernet changes apply only to W5500 and leave Wi-Fi settings alone. The management page uses HTTP with Digest authentication. Use it on a trusted management network. The device generates its password locally, and Wi-Fi credentials are stored on the tester.

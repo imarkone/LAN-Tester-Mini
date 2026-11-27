@@ -98,7 +98,7 @@ static lv_obj_t *footerStrip, *diagnosticsPage, *settingsPage, *settingsButton;
 static lv_obj_t *managementPanel, *managementTitle, *managementText;
 static uint8_t managementView;
 static bool managementStarted;
-static constexpr char firmwareVersion[] = "0.2.0";
+static constexpr char firmwareVersion[] = "0.2.1";
 static constexpr uint32_t background = 0x101820, control = 0x25384B, selected = 0x235BA8;
 
 static void setLabel(lv_obj_t *obj, const char *text) {
@@ -646,10 +646,10 @@ static void refreshManagement() {
     lv_obj_add_flag(settingsButton, LV_OBJ_FLAG_HIDDEN);
     if (managementView == 2) {
       if (state.apOn || state.connected) {
-        snprintf(text, sizeof(text), "%s%s%s%s\nUser: admin\nPassword:\n%s",
+        snprintf(text, sizeof(text), "%s%s%s%s\nUser: %s\nPassword:\n%s",
                  state.connected ? "http://" : "", state.wifiIp,
                  state.apOn ? (state.connected ? "\nSetup: http://" : "Setup: http://") : "",
-                 state.apIp, state.key);
+                 state.apIp, webUsername, state.key);
       } else {
         snprintf(text, sizeof(text), "Open WI-FI to start the setup hotspot.");
       }

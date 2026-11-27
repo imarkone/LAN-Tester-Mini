@@ -8,11 +8,12 @@
 
 static QueueHandle_t radioCommands, radioState, ethernetState, ethernetRequests, ethernetResults;
 static const char realm[] = "LAN Tester Mini";
-static const IPAddress hotspotIp{192, 168, 4, 1};
+static const IPAddress hotspotIp{10, 10, 34, 1};
 static WebServer server(80);
 static Preferences preferences;
 static bool storageReady, apOn;
-static char deviceKey[25], csrf[25], hotspot[24];
+static char deviceKey[accessPasswordLength + 1], csrf[25], hotspot[24];
+static constexpr char passwordKey[] = "access-key-v2";
 
 struct Credentials {
   char ssid[33], password[64];
@@ -20,11 +21,27 @@ struct Credentials {
 static Credentials station, pendingStation;
 static bool reconnect;
 
-static void generateKey(char *buffer) {
+static void generateCsrfToken(char *buffer) {
   uint32_t random[3];
   esp_fill_random(random, sizeof(random));
   snprintf(buffer, 25, "%08lx%08lx%08lx", static_cast<unsigned long>(random[0]),
            static_cast<unsigned long>(random[1]), static_cast<unsigned long>(random[2]));
+}
+
+static void generatePassword() {
+  constexpr char upper[] = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+  constexpr char lower[] = "abcdefghjkmnpqrstuvwxyz";
+  constexpr char digits[] = "23456789";
+  // An uppercase letter, two short letter groups, a symbol and three digits.
+  deviceKey[0] = upper[esp_random() % (sizeof(upper) - 1)];
+  for (uint8_t i = 1; i < 10; ++i) {
+    deviceKey[i] = i == 5 ? (esp_random() & 1 ? '@' : '#')
+                          : lower[esp_random() % (sizeof(lower) - 1)];
+  }
+  for (uint8_t i = 10; i < accessPasswordLength; ++i) {
+    deviceKey[i] = digits[esp_random() % (sizeof(digits) - 1)];
+  }
+  deviceKey[accessPasswordLength] = '\0';
 }
 
 static bool prepareRadio(wifi_mode_t mode) {
@@ -34,17 +51,17 @@ static bool prepareRadio(wifi_mode_t mode) {
     return false;
   }
   if (!deviceKey[0]) {
-    generateKey(deviceKey);
-    if (storageReady) preferences.putString("access-key", deviceKey);
+    generatePassword();
+    if (storageReady) preferences.putString(passwordKey, deviceKey);
   }
-  if (!csrf[0]) generateKey(csrf);
+  if (!csrf[0]) generateCsrfToken(csrf);
   return true;
 }
 
 static bool authorized() {
   server.sendHeader("Cache-Control", "no-store");
   server.sendHeader("X-Frame-Options", "DENY");
-  if (deviceKey[0] && server.authenticate("admin", deviceKey)) return true;
+  if (deviceKey[0] && server.authenticate(webUsername, deviceKey)) return true;
   server.requestAuthentication(DIGEST_AUTH, realm);
   return false;
 }
@@ -201,8 +218,8 @@ static void managementTask(void *) {
   WiFi.persistent(false);
   storageReady = preferences.begin("ltt-management", false);
   if (storageReady) {
-    if (preferences.isKey("access-key")) preferences.getString("access-key", deviceKey, sizeof(deviceKey));
-    if (strlen(deviceKey) != 24) deviceKey[0] = 0;
+    if (preferences.isKey(passwordKey)) preferences.getString(passwordKey, deviceKey, sizeof(deviceKey));
+    if (strlen(deviceKey) != accessPasswordLength) deviceKey[0] = 0;
     if (preferences.isKey("station") && preferences.getBytesLength("station") == sizeof(station)) {
       preferences.getBytes("station", &station, sizeof(station));
       station.ssid[32] = station.password[63] = 0;
