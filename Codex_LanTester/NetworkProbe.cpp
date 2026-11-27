@@ -3,8 +3,10 @@
 // Connections: W5500 SCK=GPIO2, MOSI=GPIO11, MISO=GPIO12, CS=GPIO3,
 // 3.3V=3V3, GND=GND. Leave W5500 5V, RST and INT unconnected.
 #include "NetworkProbe.h"
+#include "TaggedEthernet.h"
 
 #include <Arduino.h>
+#include <lwip/sockets.h>
 #include <string.h>
 
 #if !defined(ARDUINO_USB_CDC_ON_BOOT) || !ARDUINO_USB_CDC_ON_BOOT
@@ -23,6 +25,10 @@ uint32_t xid;
 static NetworkState net = {{}, "No IP", false, false, false, false};
 static ArpStats arp = {};
 static bool testingPorts;
+static uint16_t vlanId;
+static int pingFd = -1, portFd = -1;
+static bool vlanReady, vlanSending;
+static uint32_t vlanSentAt;
 
 struct Reply {
   uint8_t type = 0;
@@ -275,9 +281,13 @@ void setupNetwork() {
   pinMode(PIN_MISO, INPUT);
 }
 
-void applyNetwork(bool useStatic, const NetworkConfig &config) {
+void applyNetwork(bool useStatic, const NetworkConfig &config, uint16_t vlan) {
   stopArp();
   stopPortTest();
+  stopPing();
+  stopTaggedInterface();
+  vlanId = vlan;
+  vlanReady = vlanSending = false;
   dhcpState = DhcpState::Idle;
   dhcpConfigured = false;
   if (read8(COMMON, 0x0039) != 0x04) {
@@ -288,6 +298,15 @@ void applyNetwork(bool useStatic, const NetworkConfig &config) {
   clearAddress();
   makeMac();
   chipWrite(COMMON, 0x0009, mac, 6);
+  if (vlanId) {
+    write8(SOCK0, SN_IR, 0xff);
+    write8(SOCK0, SN_MR, 0x84); // MACRAW with MAC filtering, socket 0.
+    vlanReady = command(0x01) && read8(SOCK0, SN_SR) == 0x42 &&
+                startTaggedInterface(config, useStatic, mac);
+    net.status = vlanReady ? "VLAN: waiting for IP" : "VLAN interface unavailable";
+    if (!vlanReady) command(0x10);
+    return;
+  }
   if (useStatic) {
     setAddress(config.ip, config.mask, config.gateway);
     return;
@@ -382,13 +401,18 @@ static uint16_t checksum(const uint8_t *data, size_t size) {
 bool startPing(const uint8_t *target) {
   if (!net.assigned || !net.link || pingRunning || arp.scanning || testingPorts ||
       dhcpState != DhcpState::Idle) return false;
-  command(0x10);
-  write8(SOCK0, SN_IR, 0xff);
-  write8(SOCK0, SN_PROTO, 1);
-  write8(SOCK0, SN_MR, 3);
-  if (!command(0x01) || read8(SOCK0, SN_SR) != 0x32) {
+  if (vlanId) {
+    pingFd = openTaggedSocket(SOCK_RAW, IPPROTO_ICMP);
+    if (pingFd < 0) return false;
+  } else {
     command(0x10);
-    return false;
+    write8(SOCK0, SN_IR, 0xff);
+    write8(SOCK0, SN_PROTO, 1);
+    write8(SOCK0, SN_MR, 3);
+    if (!command(0x01) || read8(SOCK0, SN_SR) != 0x32) {
+      command(0x10);
+      return false;
+    }
   }
   memcpy(pingTarget, target, sizeof(pingTarget));
   echoId = static_cast<uint16_t>(esp_random());
@@ -405,7 +429,10 @@ bool startPing(const uint8_t *target) {
 
 void stopPing() {
   if (!pingRunning) return;
-  command(0x10);
+  if (pingFd >= 0) {
+    closesocket(pingFd);
+    pingFd = -1;
+  } else command(0x10);
   pingRunning = false;
   awaitingReply = false;
 }
@@ -495,6 +522,60 @@ static void servicePing() {
   awaitingReply = true;
 }
 
+static sockaddr_in endpoint(const uint8_t *ip, uint16_t port = 0) {
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_port = htons(port);
+  memcpy(&address.sin_addr.s_addr, ip, 4);
+  return address;
+}
+
+static void serviceTaggedPing() {
+  const uint32_t now = millis();
+  stats.elapsedMs = now - pingStarted;
+  if (awaitingReply) {
+    uint8_t response[80];
+    sockaddr_in from{};
+    socklen_t fromSize = sizeof(from);
+    const int length = recvfrom(pingFd, response, sizeof(response), 0,
+                                reinterpret_cast<sockaddr *>(&from), &fromSize);
+    const size_t header = length >= 20 ? (response[0] & 0x0f) * 4 : 0;
+    const bool reply = header >= 20 && length == header + sizeof(echo) &&
+                       !memcmp(&from.sin_addr.s_addr, pingTarget, 4) &&
+                       response[header] == 0 && response[header + 1] == 0 &&
+                       !memcmp(response + header + 4, echo + 4, sizeof(echo) - 4);
+    if (reply || now - sentAt >= echoTimeoutMs) {
+      awaitingReply = false;
+      stats.hasResult = true;
+      stats.timeout = !reply;
+      if (reply) {
+        stats.lastMs = now - sentAt;
+        ++stats.replies;
+      } else ++stats.lost;
+    }
+    return;
+  }
+  if (now - sentAt < pingIntervalMs) return;
+  ++echoSeq;
+  memset(echo, 0, sizeof(echo));
+  echo[0] = 8;
+  echo[4] = echoId >> 8;
+  echo[5] = echoId;
+  echo[6] = echoSeq >> 8;
+  echo[7] = echoSeq;
+  const uint16_t sum = checksum(echo, sizeof(echo));
+  echo[2] = sum >> 8;
+  echo[3] = sum;
+  const auto address = endpoint(pingTarget);
+  sentAt = now;
+  awaitingReply = sendto(pingFd, echo, sizeof(echo), 0,
+                        reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == sizeof(echo);
+  if (!awaitingReply) {
+    ++stats.lost;
+    stats.hasResult = stats.timeout = true;
+  }
+}
+
 static ArpEntry neighbors[arpCapacity];
 static uint32_t arpFirst, arpLast, arpOwn, arpAt;
 static uint64_t arpNext;
@@ -521,12 +602,14 @@ bool startArp() {
   arp.status = arp.total ? "Scanning" : "No other hosts";
   if (!arp.total) return true;
 
-  command(0x10);
-  write8(SOCK0, SN_IR, 0xff);
-  write8(SOCK0, SN_MR, 0x04); // MACRAW, socket 0
-  if (!command(0x01) || read8(SOCK0, SN_SR) != 0x42) {
+  if (!vlanId) {
     command(0x10);
-    return false;
+    write8(SOCK0, SN_IR, 0xff);
+    write8(SOCK0, SN_MR, 0x04); // MACRAW, socket 0
+    if (!command(0x01) || read8(SOCK0, SN_SR) != 0x42) {
+      command(0x10);
+      return false;
+    }
   }
   memset(arpFrame, 0, sizeof(arpFrame));
   memset(arpFrame, 0xff, 6);
@@ -544,25 +627,14 @@ bool startArp() {
 
 void stopArp() {
   if (!arp.scanning) return;
-  command(0x10);
+  if (!vlanId) command(0x10);
   arp.scanning = false;
   arp.status = "Stopped";
 }
 
-static void receiveArp() {
-  const uint16_t available = stable16(SN_RX_RSR);
-  if (available < 2) return;
-  const uint16_t ptr = read16(SOCK0, SN_RX_RD);
-  uint8_t header[2], frame[42];
-  chipRead(SOCK0_RX, ptr, header, sizeof(header));
-  const uint16_t length = (uint16_t(header[0]) << 8) | header[1];
-  if (length < sizeof(header) || length > available) return;
-  const bool enough = length >= sizeof(header) + sizeof(frame);
-  if (enough) chipRead(SOCK0_RX, ptr + sizeof(header), frame, sizeof(frame));
-  write16(SOCK0, SN_RX_RD, ptr + length);
-  write8(SOCK0, SN_CR, 0x40);
+static void recordArp(const uint8_t *frame) {
   const uint8_t reply[] = {0x08, 0x06, 0, 1, 0x08, 0, 6, 4, 0, 2};
-  if (!enough || memcmp(frame + 12, reply, sizeof(reply)) ||
+  if (memcmp(frame + 12, reply, sizeof(reply)) ||
       memcmp(frame + 32, mac, 6) || memcmp(frame + 38, net.address.ip, 4)) return;
   const uint32_t ip = ipv4Number(frame + 28);
   if (ip < arpFirst || ip > arpLast || ip >= arpNext || ip == arpOwn) return;
@@ -579,6 +651,21 @@ static void receiveArp() {
   memcpy(entry.mac, frame + 22, 6);
 }
 
+static void receiveArp() {
+  const uint16_t available = stable16(SN_RX_RSR);
+  if (available < 2) return;
+  const uint16_t ptr = read16(SOCK0, SN_RX_RD);
+  uint8_t header[2], frame[42];
+  chipRead(SOCK0_RX, ptr, header, sizeof(header));
+  const uint16_t length = (uint16_t(header[0]) << 8) | header[1];
+  if (length < sizeof(header) || length > available) return;
+  const bool enough = length >= sizeof(header) + sizeof(frame);
+  if (enough) chipRead(SOCK0_RX, ptr + sizeof(header), frame, sizeof(frame));
+  write16(SOCK0, SN_RX_RD, ptr + length);
+  write8(SOCK0, SN_CR, 0x40);
+  if (enough) recordArp(frame);
+}
+
 static void serviceArp() {
   if (!net.link) {
     stopArp();
@@ -586,7 +673,7 @@ static void serviceArp() {
     return;
   }
   const uint32_t now = millis();
-  if (read8(SOCK0, SN_CR)) return;
+  if (!vlanId && read8(SOCK0, SN_CR)) return;
   if (arpSending) {
     const uint8_t irq = read8(SOCK0, SN_IR);
     if ((irq & 0x08) || (!(irq & 0x10) && now - arpAt >= 1000)) {
@@ -596,8 +683,10 @@ static void serviceArp() {
     }
     arpSending = !(irq & 0x10);
   }
-  receiveArp();
-  if (arpSending || read8(SOCK0, SN_CR)) return;
+  if (!vlanId) {
+    receiveArp();
+    if (arpSending || read8(SOCK0, SN_CR)) return;
+  }
   if (arpNext == arpOwn) ++arpNext;
   if (arpNext > arpLast) {
     if (now - arpAt >= 800) {
@@ -606,8 +695,16 @@ static void serviceArp() {
     }
     return;
   }
-  if (now - arpAt < 30 || stable16(SN_TX_FSR) < sizeof(arpFrame)) return;
+  if (now - arpAt < 30) return;
   for (uint8_t i = 0; i < 4; ++i) arpFrame[38 + i] = arpNext >> (24 - 8 * i);
+  if (vlanId) {
+    if (!queueTaggedFrame(arpFrame, sizeof(arpFrame))) return;
+    arpAt = now;
+    ++arp.sent;
+    ++arpNext;
+    return;
+  }
+  if (stable16(SN_TX_FSR) < sizeof(arpFrame)) return;
   const uint16_t ptr = read16(SOCK0, SN_TX_WR);
   chipWrite(SOCK0_TX, ptr, arpFrame, sizeof(arpFrame));
   write16(SOCK0, SN_TX_WR, ptr + sizeof(arpFrame));
@@ -641,7 +738,10 @@ bool startPortTest(const uint8_t *ip) {
 
 void stopPortTest() {
   if (!testingPorts) return;
-  command(0x10);
+  if (portFd >= 0) {
+    closesocket(portFd);
+    portFd = -1;
+  } else if (!vlanId) command(0x10);
   testingPorts = false;
 }
 
@@ -654,6 +754,43 @@ static void servicePortTest() {
     return;
   }
   auto &result = portResults[currentPort];
+  if (vlanId) {
+    if (result == PortResult::Pending) {
+      portFd = openTaggedSocket(SOCK_STREAM, IPPROTO_TCP);
+      if (portFd < 0) result = PortResult::Error;
+      else {
+        const auto address = endpoint(portTarget, servicePorts[currentPort]);
+        if (connect(portFd, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0) {
+          result = PortResult::Open;
+        } else if (errno == EINPROGRESS) {
+          portStarted = millis();
+          result = PortResult::Testing;
+          return;
+        } else result = PortResult::Error;
+      }
+    } else {
+      fd_set writable;
+      FD_ZERO(&writable);
+      FD_SET(portFd, &writable);
+      timeval wait{};
+      const int ready = select(portFd + 1, nullptr, &writable, nullptr, &wait);
+      if (ready > 0) {
+        int error;
+        socklen_t size = sizeof(error);
+        if (getsockopt(portFd, SOL_SOCKET, SO_ERROR, &error, &size) < 0) result = PortResult::Error;
+        else if (!error) result = PortResult::Open;
+        else if (error == ECONNREFUSED) result = PortResult::Closed;
+        else if (error == ETIMEDOUT) result = PortResult::Timeout;
+        else result = PortResult::Error;
+      } else if (ready < 0) result = PortResult::Error;
+      else if (millis() - portStarted >= 1800) result = PortResult::Timeout;
+      else return;
+    }
+    if (portFd >= 0) closesocket(portFd);
+    portFd = -1;
+    if (++currentPort == servicePortCount) testingPorts = false;
+    return;
+  }
   if (result == PortResult::Pending) {
     write8(SOCK0, SN_IR, 0xff);
     write8(SOCK0, SN_MR, 1); // TCP
@@ -681,6 +818,74 @@ static void servicePortTest() {
   if (++currentPort == servicePortCount) testingPorts = false;
 }
 
+static void serviceVlan() {
+  if (!vlanReady) return;
+  updateTaggedLink(net.link);
+  NetworkConfig address{};
+  const bool assigned = taggedAddress(address);
+  if (assigned && (!net.assigned || memcmp(&net.address, &address, sizeof(address)))) {
+    Serial.print("PING READY: ping -n 4 ");
+    printIP(address.ip);
+    Serial.println();
+  }
+  net.assigned = assigned;
+  net.address = address;
+  net.status = assigned ? "" : net.link ? "VLAN: waiting for IP" : "VLAN: no link";
+  if (!net.link || read8(SOCK0, SN_CR)) return;
+
+  const uint16_t available = stable16(SN_RX_RSR);
+  if (available >= 2) {
+    const uint16_t ptr = read16(SOCK0, SN_RX_RD);
+    uint8_t size[2], header[18];
+    chipRead(SOCK0_RX, ptr, size, 2);
+    const uint16_t length = (uint16_t(size[0]) << 8) | size[1];
+    if (length >= 2 && length <= available) {
+      uint8_t *frame = nullptr;
+      if (length >= 20 && length <= 1520) {
+        chipRead(SOCK0_RX, ptr + 2, header, sizeof(header));
+        const uint16_t vid = ((header[14] & 0x0f) << 8) | header[15];
+        const bool ipv4 = header[16] == 8 && (header[17] == 0 || header[17] == 6);
+        if (header[12] == 0x81 && header[13] == 0 && vid == vlanId && ipv4) {
+          frame = static_cast<uint8_t *>(malloc(length - 6));
+          if (frame) {
+            memcpy(frame, header, 12);
+            memcpy(frame + 12, header + 16, 2);
+            chipRead(SOCK0_RX, ptr + 20, frame + 14, length - 20);
+          }
+        }
+      }
+      write16(SOCK0, SN_RX_RD, ptr + length);
+      write8(SOCK0, SN_CR, 0x40);
+      if (frame) {
+        if (arp.scanning && length - 6 >= 42) recordArp(frame);
+        inputTaggedFrame(frame, length - 6);
+      }
+    }
+  }
+  if (read8(SOCK0, SN_CR)) return;
+  if (vlanSending) {
+    const uint8_t irq = read8(SOCK0, SN_IR);
+    if (!(irq & 0x18) && millis() - vlanSentAt < 1000) return;
+    vlanSending = false;
+  }
+  static uint8_t frame[1518];
+  uint16_t length;
+  if (!peekTaggedFrame(frame, length) || stable16(SN_TX_FSR) < length + 4) return;
+  memmove(frame + 16, frame + 12, length - 12);
+  frame[12] = 0x81;
+  frame[13] = 0;
+  frame[14] = vlanId >> 8;
+  frame[15] = vlanId;
+  const uint16_t ptr = read16(SOCK0, SN_TX_WR);
+  chipWrite(SOCK0_TX, ptr, frame, length + 4);
+  write16(SOCK0, SN_TX_WR, ptr + length + 4);
+  write8(SOCK0, SN_IR, 0x18);
+  write8(SOCK0, SN_CR, 0x20);
+  vlanSentAt = millis();
+  vlanSending = true;
+  popTaggedFrame();
+}
+
 void serviceNetwork() {
   static uint32_t lastLinkRead;
   if (millis() - lastLinkRead >= 200) {
@@ -690,10 +895,14 @@ void serviceNetwork() {
     net.fullDuplex = phy & 4;
     lastLinkRead = millis();
   }
-  if (pingRunning) servicePing();
+  if (vlanId) serviceVlan();
+  if (pingRunning) {
+    if (vlanId) serviceTaggedPing();
+    else servicePing();
+  }
   else if (arp.scanning) serviceArp();
   else if (testingPorts) servicePortTest();
-  else serviceDhcp();
+  else if (!vlanId) serviceDhcp();
 }
 
 const NetworkState &networkState() { return net; }

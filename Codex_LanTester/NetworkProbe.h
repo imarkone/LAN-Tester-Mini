@@ -19,7 +19,7 @@ struct PingStats {
 };
 
 void setupNetwork();
-void applyNetwork(bool useStatic, const NetworkConfig &config);
+void applyNetwork(bool useStatic, const NetworkConfig &config, uint16_t vlan = 0);
 void serviceNetwork();
 const NetworkState &networkState();
 bool startPing(const uint8_t *target);

@@ -6,7 +6,7 @@
 #include <esp_heap_caps.h>
 #include <esp_random.h>
 
-static QueueHandle_t radioCommands, radioState, ethernetState, ethernetRequests, ethernetResults;
+static QueueHandle_t radioCommands, radioState, ethernetState, ethernetRequests, ethernetResults, diagnostics;
 static const char realm[] = "LAN Tester Mini";
 static const IPAddress hotspotIp{10, 10, 34, 1};
 static WebServer server(80);
@@ -59,6 +59,13 @@ static bool prepareRadio(wifi_mode_t mode) {
 }
 
 static bool authorized() {
+  const IPAddress local = server.client().localIP();
+  const IPAddress stationIp = WiFi.localIP();
+  if (local != IPAddress(127, 0, 0, 1) && !(apOn && local == hotspotIp) &&
+      !(WiFi.status() == WL_CONNECTED && stationIp != IPAddress() && local == stationIp)) {
+    server.send(403, "text/plain", "Use the Wi-Fi management address.");
+    return false;
+  }
   server.sendHeader("Cache-Control", "no-store");
   server.sendHeader("X-Frame-Options", "DENY");
   if (deviceKey[0] && server.authenticate(webUsername, deviceKey)) return true;
@@ -99,18 +106,26 @@ static bool viaHotspot() {
   return apOn && server.client().localIP() == hotspotIp;
 }
 
+static const char pageStart[] PROGMEM =
+  "<!doctype html><html lang='en'><meta charset='utf-8'>"
+  "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+  "<title>LAN Tester Mini</title><style>"
+  "body{font:17px system-ui;background:#101820;color:#f1f5f9;max-width:37rem;margin:1rem auto;padding:0 1rem}"
+  "nav{display:flex;gap:.5rem;margin-bottom:1rem}nav a,button{border:0;border-radius:.45rem;padding:.55rem .8rem;"
+  "color:#f1f5f9;background:#25384b;text-decoration:none}nav a{border-inline-end:3px solid #ffa545}"
+  "button{background:#235ba8}fieldset{border:1px solid #25384b;border-radius:.45rem;padding:1rem;margin:1rem 0}"
+  "label{display:block;margin:.6rem 0}input,select,button{font:inherit}"
+  "input,select{display:block;max-width:100%;padding:.35rem;box-sizing:border-box}"
+  "table{width:100%;border-collapse:collapse;text-align:left}th,td{padding:.5rem .25rem;border-bottom:1px solid #25384b}"
+  "small{color:#b5c6d6}</style><h1>LAN Tester Mini</h1>"
+  "<nav><a href='/'>IP / VLAN</a><a href='/results'>ARP / PING / INFO</a></nav>";
+
 static void page() {
   if (!authorized()) return;
   EthernetSettings net{};
   xQueuePeek(ethernetState, &net, 0);
-  String html = F("<!doctype html><html lang='en'><meta charset='utf-8'>"
-                  "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-                  "<title>LAN Tester Mini</title><style>"
-                  "body{font:17px system-ui;background:#101820;color:#f1f5f9;max-width:36rem;margin:2rem auto;padding:0 1rem}"
-                  "fieldset{border:1px solid #567;padding:1rem;margin:1rem 0;border-radius:.5rem}"
-                  "label{display:block;margin:.6rem 0}input,select,button{font:inherit;padding:.4rem}"
-                  "input{display:block;max-width:100%;box-sizing:border-box}button{margin-top:.6rem}a{color:#9cf}"
-                  "</style><h1>LAN Tester Mini</h1><p>Active Ethernet IP: ");
+  String html = FPSTR(pageStart);
+  html += F("<p>Active Ethernet IP: ");
   html += formatIp(net.active.ip);
   html += F(" &middot; Mask: ");
   html += formatIp(net.active.mask);
@@ -127,6 +142,13 @@ static void page() {
   html += "<label>IP <input name='ip' maxlength='15' required value='" + formatIp(net.config.ip) + "'></label>";
   html += "<label>Mask <input name='mask' maxlength='15' required value='" + formatIp(net.config.mask) + "'></label>";
   html += "<label>GW <input name='gw' maxlength='15' required value='" + formatIp(net.config.gateway) + "'></label>";
+  html += F("<label>VLAN <select name='tagged'><option value='0'");
+  if (!net.vlan) html += F(" selected");
+  html += F(">Untagged</option><option value='1'");
+  if (net.vlan) html += F(" selected");
+  html += F(">Tagged</option></select></label>");
+  html += "<label>VLAN ID <input type='number' name='vid' min='1' max='4094' value='" +
+          String(net.vlan ? net.vlan : 1) + "'></label>";
   html += F("<button>Save &amp; Apply</button></fieldset></form>");
   if (viaHotspot()) {
     html += F("<form method='post' action='/wifi'><fieldset><legend>Management Wi-Fi</legend>"
@@ -138,6 +160,46 @@ static void page() {
   }
   html += F("</html>");
   server.send(200, "text/html; charset=utf-8", html);
+}
+
+static void resultsPage() {
+  if (!authorized()) return;
+  static DiagnosticSnapshot data;
+  xQueuePeek(diagnostics, &data, 0);
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/html; charset=utf-8", "");
+  server.sendContent_P(pageStart);
+  String section = F("<h2>PING</h2><p>Target ");
+  section += formatIp(data.target);
+  section += data.pingRunning ? F(" &middot; Running") : F(" &middot; Stopped");
+  section += "<br>OK " + String(data.ping.replies) + " &middot; Lost " + String(data.ping.lost);
+  section += "<br>Elapsed: " + String(data.ping.elapsedMs / 1000) + " s";
+  if (data.ping.hasResult) {
+    section += data.ping.timeout ? String(F("<br>Last: Timeout")) :
+                                   "<br>Last: " + String(data.ping.lastMs) + " ms";
+  }
+  section += F("</p><h2>INFO</h2><p>Firmware ");
+  section += firmwareVersion;
+  section += F("<br>");
+  if (WiFi.status() == WL_CONNECTED) {
+    section += "Wi-Fi: UP &middot; " + String(WiFi.RSSI()) + " dBm &middot; Channel " + String(WiFi.channel()) + "<br>";
+  } else section += F("Wi-Fi station: Down<br>");
+  section += "Battery: " + (isfinite(data.battery) ? String(data.battery, 2) + " V" : String("Unavailable"));
+  section += "<br>Ambient: " + (isfinite(data.ambient) ? String(data.ambient, 1) + " C" : String("Unavailable"));
+  section += F("</p><h2>ARP</h2><p>");
+  section += String(data.discovery.count) + (data.discovery.listFull ? "+" : "") + " found";
+  section += F("</p><table><thead><tr><th>IP</th><th>MAC</th></tr></thead><tbody>");
+  server.sendContent(section);
+  for (uint16_t i = 0; i < data.discovery.count; ++i) {
+    const auto &entry = data.arp[i];
+    const auto &m = entry.mac;
+    char row[90];
+    snprintf(row, sizeof(row), "<tr><td>%s</td><td>%02X:%02X:%02X:%02X:%02X:%02X</td></tr>",
+             formatIp(entry.ip).c_str(), m[0], m[1], m[2], m[3], m[4], m[5]);
+    server.sendContent(row);
+  }
+  server.sendContent(F("</tbody></table><p><a href='/results'>Refresh</a></p></html>"));
+  server.sendContent("");
 }
 
 static void redirectHome() {
@@ -157,6 +219,21 @@ static void changeEthernet() {
     return;
   }
   request.useStatic = mode == "static";
+  if (server.hasArg("tagged")) {
+    const String tagged = server.arg("tagged"), vid = server.arg("vid");
+    if (tagged == "1" && vid.length() <= 4 && vid.length() &&
+        strspn(vid.c_str(), "0123456789") == vid.length() &&
+        vid.toInt() >= 1 && vid.toInt() <= 4094) {
+      request.vlan = vid.toInt();
+    } else if (tagged != "0") {
+      server.send(400, "text/plain", "Tagged VLAN ID must be between 1 and 4094.");
+      return;
+    }
+  } else {
+    EthernetSettings saved{};
+    xQueuePeek(ethernetState, &saved, 0);
+    request.vlan = saved.vlan;
+  }
   xQueueReset(ethernetResults);
   if (xQueueSend(ethernetRequests, &request, 0) != pdTRUE) {
     server.send(503, "text/plain", "Ethernet configuration is busy.");
@@ -227,6 +304,7 @@ static void managementTask(void *) {
   }
   snprintf(hotspot, sizeof(hotspot), "LAN-Tester-%04X", static_cast<unsigned>(ESP.getEfuseMac() & 0xffff));
   server.on("/", HTTP_GET, page);
+  server.on("/results", HTTP_GET, resultsPage);
   server.on("/ethernet", HTTP_POST, changeEthernet);
   server.on("/wifi", HTTP_POST, changeWifi);
   connectStation();
@@ -258,6 +336,11 @@ static void managementTask(void *) {
       if (connected) strlcpy(state.wifiIp, WiFi.localIP().toString().c_str(), sizeof(state.wifiIp));
       if (apOn) strlcpy(state.apIp, WiFi.softAPIP().toString().c_str(), sizeof(state.apIp));
       state.connected = connected;
+      if (connected) {
+        strlcpy(state.network, WiFi.SSID().c_str(), sizeof(state.network));
+        state.rssi = WiFi.RSSI();
+        state.channel = WiFi.channel();
+      }
       state.apOn = apOn;
       xQueueOverwrite(radioState, &state);
       published = millis();
@@ -272,7 +355,8 @@ bool setupManagement() {
   ethernetState = xQueueCreate(1, sizeof(EthernetSettings));
   ethernetRequests = xQueueCreate(1, sizeof(EthernetSettings));
   ethernetResults = xQueueCreate(1, sizeof(const char *));
-  return radioCommands && radioState && ethernetState && ethernetRequests && ethernetResults &&
+  diagnostics = xQueueCreate(1, sizeof(DiagnosticSnapshot));
+  return radioCommands && radioState && ethernetState && ethernetRequests && ethernetResults && diagnostics &&
          xTaskCreate(managementTask, "management", 8192, nullptr, 1, nullptr) == pdPASS;
 }
 
@@ -285,3 +369,4 @@ bool managementState(ManagementState &state) { return xQueuePeek(radioState, &st
 void publishEthernet(const EthernetSettings &state) { xQueueOverwrite(ethernetState, &state); }
 bool readEthernetRequest(EthernetSettings &request) { return xQueueReceive(ethernetRequests, &request, 0) == pdTRUE; }
 void completeEthernetRequest(const char *error) { xQueueOverwrite(ethernetResults, &error); }
+void publishDiagnostics(const DiagnosticSnapshot &snapshot) { xQueueOverwrite(diagnostics, &snapshot); }

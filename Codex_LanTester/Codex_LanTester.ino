@@ -96,9 +96,12 @@ static bool viewingArp, viewingPorts;
 static lv_obj_t *footer[4];
 static lv_obj_t *footerStrip, *diagnosticsPage, *settingsPage, *settingsButton;
 static lv_obj_t *managementPanel, *managementTitle, *managementText;
+static lv_obj_t *vlanModeButton, *vlanIdInput, *vlanKeyboard, *vlanApplyButton;
+static uint16_t savedVlan;
+static bool draftTagged;
+static float batteryVoltage = NAN, ambientTemperature = NAN;
 static uint8_t managementView;
 static bool managementStarted;
-static constexpr char firmwareVersion[] = "0.2.1";
 static constexpr uint32_t background = 0x101820, control = 0x25384B, selected = 0x235BA8;
 
 static void setLabel(lv_obj_t *obj, const char *text) {
@@ -264,12 +267,14 @@ static const char *validateStatic(const NetworkConfig &config) {
   return nullptr;
 }
 
-static bool saveConfig(const NetworkConfig &config, bool useStatic) {
-  uint8_t record[13] = {};
+static bool saveConfig(const NetworkConfig &config, bool useStatic, uint16_t vlan) {
+  uint8_t record[15] = {};
   memcpy(record, config.ip, 4);
   memcpy(record + 4, config.mask, 4);
   memcpy(record + 8, config.gateway, 4);
   record[12] = useStatic;
+  record[13] = vlan >> 8;
+  record[14] = vlan;
   return storageReady && preferences.putBytes("net", record, sizeof(record)) == sizeof(record);
 }
 
@@ -280,15 +285,16 @@ static void serviceManagement() {
     const char *error = nullptr;
     if (running || viewingArp || viewingPorts) error = "Stop the active diagnostic on the tester first.";
     else if (request.useStatic) error = validateStatic(request.config);
-    if (!error && !saveConfig(request.config, request.useStatic)) error = "Could not save Ethernet settings.";
+    if (!error && !saveConfig(request.config, request.useStatic, request.vlan)) error = "Could not save Ethernet settings.";
     if (!error) {
       saved = draft = request.config;
       staticMode = editingStatic = request.useStatic;
-      applyNetwork(staticMode, saved);
+      savedVlan = request.vlan;
+      applyNetwork(staticMode, saved, savedVlan);
       if (field != PingTarget) selectField(BoardIP);
-      if (staticMode && !networkState().assigned) error = networkState().status;
+      if (staticMode && !savedVlan && !networkState().assigned) error = networkState().status;
     }
-    const EthernetSettings snapshot{saved, networkState().address, staticMode};
+    const EthernetSettings snapshot{saved, networkState().address, staticMode, savedVlan};
     publishEthernet(snapshot);
     completeEthernetRequest(error);
   }
@@ -308,8 +314,46 @@ static void managementClick(lv_event_t *event) {
     return;
   }
   managementView = action;
+  setLabel(managementText, "");
+  if (action == 4) {
+    draftTagged = savedVlan != 0;
+    char number[5];
+    snprintf(number, sizeof(number), "%u", savedVlan ? savedVlan : 1);
+    lv_textarea_set_text(vlanIdInput, number);
+    lv_obj_add_flag(vlanKeyboard, LV_OBJ_FLAG_HIDDEN);
+  }
   lv_obj_move_foreground(managementPanel);
   lv_obj_clear_flag(managementPanel, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void editVlanId(lv_event_t *) {
+  lv_obj_clear_flag(vlanKeyboard, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void hideVlanKeyboard(lv_event_t *) {
+  lv_obj_add_flag(vlanKeyboard, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void toggleVlan(lv_event_t *) {
+  draftTagged = !draftTagged;
+  setLabel(managementText, "VLAN ID 1-4094");
+  lv_obj_add_flag(vlanKeyboard, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void applyVlan(lv_event_t *) {
+  const char *text = lv_textarea_get_text(vlanIdInput);
+  const long vlan = draftTagged ? strtol(text, nullptr, 10) : 0;
+  if (draftTagged && (vlan < 1 || vlan > 4094)) {
+    setLabel(managementText, "VLAN ID must be 1-4094");
+    return;
+  }
+  if (!saveConfig(saved, staticMode, vlan)) {
+    setLabel(managementText, "Save failed");
+    return;
+  }
+  savedVlan = vlan;
+  applyNetwork(staticMode, saved, savedVlan);
+  setLabel(managementText, "Saved and applied");
 }
 
 static void hotspotClick(lv_event_t *) {
@@ -380,13 +424,13 @@ static void footerClick(lv_event_t *event) {
       else setLabel(message, "Check link, IP and mask");
       return;
     }
-    if (!saveConfig(saved, false)) {
+    if (!saveConfig(saved, false, savedVlan)) {
       setLabel(message, "Save failed");
       return;
     }
     staticMode = editingStatic = false;
     selectField(BoardIP);
-    applyNetwork(false, saved);
+    applyNetwork(false, saved, savedVlan);
   } else if (field == PingTarget) {
     if (!target[0] || target[0] == 127 || target[0] >= 224) {
       setLabel(message, "Invalid target");
@@ -407,13 +451,13 @@ static void footerClick(lv_event_t *event) {
       setLabel(message, error);
       return;
     }
-    if (!saveConfig(draft, true)) {
+    if (!saveConfig(draft, true, savedVlan)) {
       setLabel(message, "Save failed");
       return;
     }
     saved = draft;
     staticMode = true;
-    applyNetwork(true, saved);
+    applyNetwork(true, saved, savedVlan);
     setLabel(message, networkState().assigned ? "Applied" : networkState().status);
   }
 }
@@ -436,17 +480,21 @@ static lv_obj_t *makeKeypad(lv_obj_t *screen, const char **keys, int y, int heig
 
 static void createEditor() {
   storageReady = preferences.begin("lan-tester", false);
-  uint8_t record[13];
+  uint8_t record[15];
   if (storageReady && preferences.isKey("net")) {
     const size_t length = preferences.getBytesLength("net");
-    if ((length == 5 || length == sizeof(record)) &&
-        preferences.getBytes("net", record, length) == length && record[length - 1] <= 1) {
+    if ((length == 5 || length == 13 || length == sizeof(record)) &&
+        preferences.getBytes("net", record, length) == length && record[length == 5 ? 4 : 12] <= 1) {
       memcpy(saved.ip, record, 4);
-      if (length == sizeof(record)) {
+      if (length >= 13) {
         memcpy(saved.mask, record + 4, 4);
         memcpy(saved.gateway, record + 8, 4);
       }
-      staticMode = record[length - 1];
+      staticMode = record[length == 5 ? 4 : 12];
+      if (length == sizeof(record)) {
+        savedVlan = (uint16_t(record[13]) << 8) | record[14];
+        if (savedVlan > 4094) savedVlan = 0;
+      }
     }
   } else if (storageReady && preferences.isKey("ip") && preferences.getBytesLength("ip") == 4) {
     preferences.getBytes("ip", saved.ip, 4);
@@ -561,9 +609,9 @@ static void createEditor() {
     footer[i] = makeButton(diagnosticsPage, captions[i], positions[i], 0, widths[i] - (i == 3 ? 5 : 0), 33,
                            footerClick, reinterpret_cast<void *>(i), &lv_font_montserrat_14);
   }
-  static const char *settingsNames[] = {"BACK", "WI-FI", "WEB", "INFO"};
-  for (uintptr_t i = 0; i < 4; ++i) {
-    makeButton(settingsPage, settingsNames[i], 5 + i * 79, 0, 77, 33,
+  static const char *settingsNames[] = {"BACK", "WI-FI", "WEB", "INFO", "VLAN"};
+  for (uintptr_t i = 0; i < 5; ++i) {
+    makeButton(settingsPage, settingsNames[i], 5 + i * 63, 0, 61, 33,
                managementClick, reinterpret_cast<void *>(i), &lv_font_montserrat_14);
   }
   for (auto *page : {diagnosticsPage, settingsPage}) {
@@ -588,6 +636,25 @@ static void createEditor() {
   lv_obj_set_style_text_line_space(managementText, 4, 0);
   settingsButton = makeButton(managementPanel, "START SETUP AP", 8, 132, 210, 37,
                               hotspotClick, nullptr, &lv_font_montserrat_14);
+  vlanModeButton = makeButton(managementPanel, "Untagged", 8, 70, 138, 37,
+                               toggleVlan, nullptr, &lv_font_montserrat_14);
+  vlanIdInput = lv_textarea_create(managementPanel);
+  lv_obj_set_pos(vlanIdInput, 154, 70);
+  lv_obj_set_size(vlanIdInput, 158, 37);
+  lv_textarea_set_one_line(vlanIdInput, true);
+  lv_textarea_set_accepted_chars(vlanIdInput, "0123456789");
+  lv_textarea_set_max_length(vlanIdInput, 4);
+  lv_obj_add_event_cb(vlanIdInput, editVlanId, LV_EVENT_CLICKED, nullptr);
+  vlanApplyButton = makeButton(managementPanel, "APPLY", 8, 128, 138, 37,
+                                applyVlan, nullptr, &lv_font_montserrat_14);
+  vlanKeyboard = lv_keyboard_create(managementPanel);
+  lv_obj_set_pos(vlanKeyboard, 0, 66);
+  lv_obj_set_size(vlanKeyboard, 320, 107);
+  lv_keyboard_set_mode(vlanKeyboard, LV_KEYBOARD_MODE_NUMBER);
+  lv_keyboard_set_textarea(vlanKeyboard, vlanIdInput);
+  lv_obj_add_event_cb(vlanKeyboard, hideVlanKeyboard, LV_EVENT_READY, nullptr);
+  lv_obj_add_event_cb(vlanKeyboard, hideVlanKeyboard, LV_EVENT_CANCEL, nullptr);
+  lv_obj_add_flag(vlanKeyboard, LV_OBJ_FLAG_HIDDEN);
   lv_obj_add_flag(managementPanel, LV_OBJ_FLAG_HIDDEN);
   lv_obj_update_layout(screen);
   Serial.printf("Layout %dx%d; keypad %dx%d; footer height %d\n",
@@ -632,15 +699,29 @@ static void refreshManagement() {
   if (!managementView) return;
   ManagementState state{};
   if (managementStarted) managementState(state);
-  static const char *titles[] = {"", "WI-FI", "WEB", "INFO"};
+  static const char *titles[] = {"", "WI-FI", "WEB", "INFO", "VLAN"};
   setLabel(managementTitle, titles[managementView]);
+  for (auto *obj : {vlanModeButton, vlanIdInput, vlanApplyButton}) {
+    if (managementView == 4) lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+  }
+  if (managementView == 4) {
+    lv_obj_add_flag(settingsButton, LV_OBJ_FLAG_HIDDEN);
+    setLabel(lv_obj_get_child(vlanModeButton, 0), draftTagged ? "Tagged" : "Untagged");
+    if (draftTagged) lv_obj_clear_state(vlanIdInput, LV_STATE_DISABLED);
+    else lv_obj_add_state(vlanIdInput, LV_STATE_DISABLED);
+    if (!lv_label_get_text(managementText)[0]) setLabel(managementText, "VLAN ID 1-4094");
+    return;
+  }
+  lv_obj_add_flag(vlanKeyboard, LV_OBJ_FLAG_HIDDEN);
   char text[240];
   if (managementView == 1) {
     if (!managementStarted) lv_obj_add_state(settingsButton, LV_STATE_DISABLED);
     lv_obj_clear_flag(settingsButton, LV_OBJ_FLAG_HIDDEN);
     setLabel(lv_obj_get_child(settingsButton, 0), state.apOn ? "STOP SETUP AP" : "START SETUP AP");
-    snprintf(text, sizeof(text), "Station: %s\nSSID: %s\nSetup AP: %s%s",
-             state.connected ? state.wifiIp : "not connected", state.network[0] ? state.network : "-",
+    snprintf(text, sizeof(text), "SSID %s: %s\nStation IP: %s\nSetup AP: %s%s",
+             state.connected ? "UP" : "DOWN", state.network[0] ? state.network : "-",
+             state.connected ? state.wifiIp : "-",
              state.apOn ? state.hotspot : "off", state.apOn ? "\nSee WEB for password and URL." : "");
   } else {
     lv_obj_add_flag(settingsButton, LV_OBJ_FLAG_HIDDEN);
@@ -654,27 +735,17 @@ static void refreshManagement() {
         snprintf(text, sizeof(text), "Open WI-FI to start the setup hotspot.");
       }
     } else {
-      static uint32_t sampled;
       static char battery[20] = "Unavailable";
       static char temperature[20] = "Unavailable";
-      if (!sampled || millis() - sampled >= 1000) {
-        float voltage;
-        uint16_t raw;
-        if (Board_ReadBatteryVoltage(voltage, raw) && voltage >= 2.0f) {
-          snprintf(battery, sizeof(battery), "%.2f V", static_cast<double>(voltage));
-        } else {
-          strlcpy(battery, "Unavailable", sizeof(battery));
-        }
-        float ambient;
-        if (readAmbientTemperature(ambient)) {
-          snprintf(temperature, sizeof(temperature), "%.1f C", static_cast<double>(ambient));
-        } else {
-          strlcpy(temperature, "Unavailable", sizeof(temperature));
-        }
-        sampled = millis();
-      }
-      snprintf(text, sizeof(text), "Firmware %s\nBattery: %s\nAmbient: %s\nEthernet: W5500",
-               firmwareVersion, battery, temperature);
+      if (isfinite(batteryVoltage)) snprintf(battery, sizeof(battery), "%.2f V", static_cast<double>(batteryVoltage));
+      else strlcpy(battery, "Unavailable", sizeof(battery));
+      if (isfinite(ambientTemperature)) snprintf(temperature, sizeof(temperature), "%.1f C", static_cast<double>(ambientTemperature));
+      else strlcpy(temperature, "Unavailable", sizeof(temperature));
+      char wifi[45];
+      if (state.connected) snprintf(wifi, sizeof(wifi), "%d dBm / CH %u", state.rssi, state.channel);
+      else strlcpy(wifi, "Station down", sizeof(wifi));
+      snprintf(text, sizeof(text), "Firmware %s\nBattery: %s\nAmbient: %s\nWi-Fi: %s",
+               firmwareVersion, battery, temperature, wifi);
     }
   }
   setLabel(managementText, text);
@@ -823,7 +894,7 @@ static void serviceDisplay()
 void setup() {
   setupDisplay();
   setupNetwork();
-  applyNetwork(staticMode, saved);
+  applyNetwork(staticMode, saved, savedVlan);
   managementStarted = setupManagement();
 }
 
@@ -833,8 +904,29 @@ void loop() {
   static uint32_t refreshed;
   if (millis() - refreshed >= 100) {
     if (managementStarted) {
-      const EthernetSettings snapshot{saved, networkState().address, staticMode};
+      const EthernetSettings snapshot{saved, networkState().address, staticMode, savedVlan};
       publishEthernet(snapshot);
+      static uint32_t diagnosticAt;
+      if (!diagnosticAt || millis() - diagnosticAt >= 1000) {
+        static DiagnosticSnapshot diagnostic;
+        static uint32_t sampled;
+        if (!sampled || (!running && !arpStats().scanning && millis() - sampled >= 4000)) {
+          float value;
+          uint16_t raw;
+          batteryVoltage = Board_ReadBatteryVoltage(value, raw) && value >= 2.0f ? value : NAN;
+          ambientTemperature = readAmbientTemperature(value) ? value : NAN;
+          sampled = millis();
+        }
+        diagnostic.discovery = arpStats();
+        diagnostic.ping = pingStats();
+        diagnostic.pingRunning = running;
+        diagnostic.battery = batteryVoltage;
+        diagnostic.ambient = ambientTemperature;
+        memcpy(diagnostic.target, target, 4);
+        for (uint16_t i = 0; i < diagnostic.discovery.count; ++i) diagnostic.arp[i] = arpEntry(i);
+        publishDiagnostics(diagnostic);
+        diagnosticAt = millis();
+      }
     }
     refreshScreen();
     refreshed = millis();

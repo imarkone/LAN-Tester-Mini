@@ -44,7 +44,11 @@ arduino-cli compile --fqbn esp32:esp32:esp32c5:CDCOnBoot=cdc,PartitionScheme=no_
 
 The web server runs over the ESP32 Wi-Fi interface. Ethernet changes apply only to W5500 and leave Wi-Fi settings alone. The management page uses HTTP with Digest authentication. Use it on a trusted management network. The device generates its password locally, and Wi-Fi credentials are stored on the tester.
 
-**INFO** shows the firmware version, measured battery voltage, and ambient temperature when available.
+The **ARP / PING / INFO** page shows a snapshot of the results from the tester. Use **Refresh** to get the latest results. **INFO** shows the firmware version, measured battery voltage, ambient temperature, and Wi-Fi RSSI and channel when available. **WI-FI** labels an associated station as **SSID UP**. The setup hotspot can remain on while the station is connected until you tap **STOP SETUP AP**.
+
+## VLAN
+
+Open **VLAN** on the display, or **IP / VLAN** in the Wi-Fi web interface. Use **Untagged** on an access port. For a trunk port, select **Tagged** and enter an allowed 802.1Q VLAN ID from 1 to 4094. The tester uses one tagged VLAN at a time. The Wi-Fi management connection is separate from the test VLAN.
 
 ## Attribution
 
