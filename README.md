@@ -54,6 +54,10 @@ On the display, the full-width keypad enters the VLAN ID directly. **DEL** remov
 
 When a compatible speaker is connected to the board's speaker socket, accepted taps play a short click. An out-of-range IPv4 octet or VLAN ID plays a descending two-note cue.
 
+## Enclosure
+
+A 3D-printable case (STL, STEP and the parametric CadQuery source) is in [`hardware/case`](hardware/case/README.md).
+
 ## Attribution
 
 The display and touch integration is adapted from the [Waveshare Arduino LVGL example](https://github.com/waveshareteam/ESP32-C5-Touch-LCD-2.8/tree/main/examples/arduino/examples/06_lvgl_demo). The project includes the upstream Apache 2.0 license. Waveshare board libraries and LVGL are obtained separately from the linked repository.
