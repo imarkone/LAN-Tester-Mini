@@ -2,6 +2,30 @@
 
 A handheld Ethernet diagnostic tool built with a Waveshare ESP32-C5-Touch-LCD-2.8 and a W5500 SPI Ethernet module. Its 320 × 240 touch interface supports DHCP, static IPv4 settings, continuous ICMP ping, ARP discovery, and TCP service checks.
 
+<p align="center">
+  <img src="docs/images/hero.jpg" alt="LAN Tester Mini with an RJ45 patch cable and USB-C connected" width="640">
+</p>
+
+<p align="center"><b>No soldering required.</b> Off-the-shelf modules, plug-in cables, a 3D-printed case and a few screws.</p>
+
+| Ping | DHCP | ARP scan | Static IP |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/images/ping.jpg" alt="Continuous ping" width="200"> | <img src="docs/images/dhcp.jpg" alt="DHCP lease" width="200"> | <img src="docs/images/arp.jpg" alt="ARP discovery" width="200"> | <img src="docs/images/static_ip.jpg" alt="Static IP keypad" width="200"> |
+
+## No-soldering design
+
+Every electrical connection is a plug-in connector, so the tester can be built with a screwdriver and taken apart again:
+
+- **Ethernet**: the W5500 module connects to the ESP32-C5 board with plug-in jumper cables, Dupont sockets on the W5500 side (see [Wiring](#wiring)).
+- **Battery and speaker**: plug into the board's own BAT and SPK connectors.
+- **Case**: the board sits on M2.5 screws, the display frame and the W5500 cover snap on, and the cover is held by two M3 screws. Details in [`hardware/case`](hardware/case/README.md).
+
+The only hot tool in the build is a soldering iron tip used to press four brass heat-set inserts into the printed case. No electronics soldering.
+
+<p align="center">
+  <img src="docs/images/side_buttons.jpg" alt="Side view with TF card slot and three printed button plungers" width="520">
+</p>
+
 ## Wiring
 
 | W5500 | ESP32-C5 |
@@ -53,6 +77,10 @@ Open **VLAN** on the display, or **IP / VLAN** in the Wi-Fi web interface. Use *
 On the display, the full-width keypad enters the VLAN ID directly. **DEL** removes a digit and **APPLY** commits the mode and ID. Orange text marks the active tab in the bottom row.
 
 When a compatible speaker is connected to the board's speaker socket, accepted taps play a short click. An out-of-range IPv4 octet or VLAN ID plays a descending two-note cue.
+
+## Enclosure
+
+A 3D-printable case (STL, STEP and the parametric CadQuery source) is in [`hardware/case`](hardware/case/README.md).
 
 ## Attribution
 
