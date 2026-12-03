@@ -1,12 +1,28 @@
 # LAN Tester Mini
 
-A handheld Ethernet diagnostic tool built with a Waveshare ESP32-C5-Touch-LCD-2.8 and a W5500 SPI Ethernet module. Its 320 × 240 touch interface supports DHCP, static IPv4 settings, continuous ICMP ping, ARP discovery, and TCP service checks.
+**A pocket Ethernet tester built from two off-the-shelf boards: a Waveshare ESP32-C5-Touch-LCD-2.8 and a W5500 Ethernet module.** Plug them together with jumper leads and mount them in the [3D-printed case](hardware/case/README.md). No electronics soldering required. Choose the C5 kit with the included 3.7 V battery for portable use.
 
 <p align="center">
-  <img src="docs/images/hero.jpg" alt="LAN Tester Mini with an RJ45 patch cable and USB-C connected" width="640">
+  <img src="docs/images/lan-tester-mini-banner.png" alt="LAN Tester Mini: ESP32-C5 Touch LCD 2.8 plus W5500 Ethernet, with plug-in wiring, an optional battery kit, and a 3D-printed case" width="900">
 </p>
 
-<p align="center"><b>No soldering required.</b> Off-the-shelf modules, plug-in cables, a 3D-printed case and a few screws.</p>
+### What it can do
+
+| | |
+| --- | --- |
+| **Static IP & DHCP** | Set IPv4, subnet mask and gateway, or obtain and renew a DHCP lease. |
+| **Tagged VLAN** | Test untagged traffic or one 802.1Q VLAN at a time. |
+| **Ping & traceroute** | Run continuous ICMP ping and trace the route to a target. |
+| **ARP scan & TCP checks** | Discover local devices and check common TCP services. |
+| **DNS lookup** | Resolve hostnames and run reverse lookups. |
+| **Switch discovery** | Read LLDP details when the connected port advertises them. |
+| **Wi-Fi remote setup & testing** | Configure Ethernet and run diagnostics from a phone or laptop. Wired tests run through the W5500. |
+
+[Build it](#build) · [See the wiring](#wiring) · [Download the case files](hardware/case/README.md)
+
+<p align="center">
+  <img src="docs/images/hero.jpg" alt="Assembled LAN Tester Mini with an RJ45 patch cable and USB-C connected" width="640">
+</p>
 
 | Ping | DHCP | ARP scan | Static IP |
 | :---: | :---: | :---: | :---: |
