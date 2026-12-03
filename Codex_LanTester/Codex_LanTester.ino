@@ -1946,6 +1946,7 @@ static const char *applyDiagnosticRequest(const DiagnosticRequest &request) {
   }
   if (request.action == DiagnosticAction::Trace) {
     if (batteryTestActive) return "Stop the battery test first.";
+    stopLldp();
     const char *error = startTrace(request.ip);
     if (!error) {
       memcpy(target, request.ip, sizeof(target));
@@ -1956,6 +1957,7 @@ static const char *applyDiagnosticRequest(const DiagnosticRequest &request) {
   }
   if (request.action == DiagnosticAction::DnsForward || request.action == DiagnosticAction::DnsReverse) {
     if (batteryTestActive) return "Stop the battery test first.";
+    stopLldp();
     return startDnsLookup(request.action == DiagnosticAction::DnsReverse, request.dnsTarget);
   }
   if (request.action == DiagnosticAction::StopSwitch) {
@@ -1983,7 +1985,6 @@ static const char *applyDiagnosticRequest(const DiagnosticRequest &request) {
     return nullptr;
   }
   if (running || portTestRunning()) return "Stop the active diagnostic first.";
-  if (lldpListening()) return "Stop SWITCH detection first.";
   if (viewingPorts && request.action != DiagnosticAction::Ports) {
     viewingPorts = false;
     lv_obj_add_flag(portPanel, LV_OBJ_FLAG_HIDDEN);
@@ -1994,6 +1995,7 @@ static const char *applyDiagnosticRequest(const DiagnosticRequest &request) {
     for (uint16_t i = 0; i < arpStats().count; ++i) {
       const auto &entry = arpEntry(i);
       if (memcmp(entry.ip, request.ip, sizeof(entry.ip))) continue;
+      stopLldp();
       if (!viewingArp) {
         closeManagement();
         lv_obj_scroll_to_x(footerStrip, 0, LV_ANIM_OFF);
@@ -2008,6 +2010,7 @@ static const char *applyDiagnosticRequest(const DiagnosticRequest &request) {
     if (arpStats().scanning) return "Stop the active ARP scan first.";
     showArp(false);
   }
+  stopLldp();
   if (request.action == DiagnosticAction::Ping) {
     if (!startPing(request.ip)) return "Check Ethernet link and IP.";
     closeManagement();
