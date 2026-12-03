@@ -5,16 +5,18 @@
 #include <WebServer.h>
 #include <WiFi.h>
 #include <esp_heap_caps.h>
+#include <esp_memory_utils.h>
 #include <esp_random.h>
 #include <lwip/sockets.h>
 #include <errno.h>
+#include <new>
 
 static QueueHandle_t diagnosticRequests, diagnosticResults;
 static QueueHandle_t wifiScans, wifiSaves, wifiSaveResults;
 static QueueHandle_t wifiEnableRequests, passwordResetRequests, radioPauseRequests, radioCommands, radioState, ethernetState, ethernetRequests, ethernetResults, diagnostics;
 static StaticQueue_t diagnosticsControl;
 // HTTP handlers run serially in the management task and share this read buffer.
-static DiagnosticSnapshot webDiagnostics;
+static DiagnosticSnapshot *webDiagnostics;
 static const char realm[] = "LAN Tester Mini";
 static const IPAddress hotspotIp{10, 10, 34, 1};
 class ManagementServer : public WebServer {
@@ -84,6 +86,7 @@ static Credentials profiles[wifiCapacity];
 static int8_t connectingProfile = -1;
 static uint8_t nextProfile;
 static uint32_t wifiAttemptAt;
+static uint32_t wifiAssociatedAt;
 static bool restartStation, stationWasConnected, stationStarting;
 static bool roamScanning;
 static uint32_t roamCheckedAt;
@@ -430,7 +433,7 @@ static void batteryLogPage() {
 
 static void batteryPage() {
   if (!authorized()) return;
-  auto &data = webDiagnostics;
+  auto &data = *webDiagnostics;
   if (xQueuePeek(diagnostics, &data, 0) != pdTRUE || !data.batterySampleMs) {
     server.send(503, "application/json", "{\"error\":\"Waiting for battery sample\"}");
     return;
@@ -446,7 +449,7 @@ static void batteryPage() {
 
 static void tracePage() {
   if (!authorized()) return;
-  auto &data = webDiagnostics;
+  auto &data = *webDiagnostics;
   xQueuePeek(diagnostics, &data, 0);
   const auto &trace = data.trace;
   String result = F("<p>");
@@ -481,7 +484,7 @@ static void tracePage() {
 
 static void dnsPage() {
   if (!authorized()) return;
-  auto &data = webDiagnostics;
+  auto &data = *webDiagnostics;
   xQueuePeek(diagnostics, &data, 0);
   const auto &dns = data.dns;
   String result = F("<p>");
@@ -515,7 +518,7 @@ static void dnsPage() {
 
 static void switchPage() {
   if (!authorized()) return;
-  auto &data = webDiagnostics;
+  auto &data = *webDiagnostics;
   xQueuePeek(diagnostics, &data, 0);
   String section = data.switchListening ? F("<p data-waiting>Link ") : F("<p>Link ");
   if (data.link) {
@@ -559,7 +562,7 @@ static void switchPage() {
 
 static void resultsPage() {
   if (!authorized()) return;
-  auto &data = webDiagnostics;
+  auto &data = *webDiagnostics;
   xQueuePeek(diagnostics, &data, 0);
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200, "text/html; charset=utf-8", "");
@@ -916,6 +919,7 @@ static void serviceStation(bool connected) {
     if (connectingProfile >= 0) WiFi.disconnect(false, false);
     connectingProfile = -1;
     restartStation = stationWasConnected = stationStarting = false;
+    wifiAssociatedAt = 0;
     const wifi_mode_t idleMode = apOn ? WIFI_AP : WIFI_OFF;
     if (WiFi.getMode() != idleMode) WiFi.mode(idleMode);
     return;
@@ -945,7 +949,18 @@ static void serviceStation(bool connected) {
     stationWasConnected = true;
     return;
   }
-  if (!retry && connectingProfile >= 0 && millis() - wifiAttemptAt < 12000UL) return;
+  if (!retry && connectingProfile >= 0) {
+    // Association and DHCP are separate phases. A slow lease must not restart association.
+    const uint32_t now = millis();
+    if (WiFi.STA.connected()) {
+      if (!wifiAssociatedAt) wifiAssociatedAt = now;
+      if (now - wifiAssociatedAt < 45000UL) return;
+      Serial.println("Wi-Fi station: DHCP timeout");
+    } else {
+      wifiAssociatedAt = 0;
+      if (now - wifiAttemptAt < 20000UL) return;
+    }
+  }
   if (!retry && apOn && WiFi.softAPgetStationNum()) return;
   if (!restartStation && stationWasConnected && connectingProfile >= 0) nextProfile = connectingProfile;
   restartStation = stationWasConnected = false;
@@ -956,6 +971,7 @@ static void serviceStation(bool connected) {
     // Disable STA to stop the driver's in-flight reconnect. Keep the setup AP active.
     if (connectingProfile >= 0) WiFi.mode(apOn ? WIFI_AP : WIFI_OFF);
     connectingProfile = slot;
+    wifiAssociatedAt = 0;
     wifiAttemptAt = millis();
     stationStarting = true;
     return;
@@ -977,6 +993,15 @@ static void toggleHotspot() {
 
 static void managementTask(void *) {
   WiFi.persistent(false);
+  WiFi.onEvent([](arduino_event_id_t event, arduino_event_info_t info) {
+    if (event == ARDUINO_EVENT_WIFI_STA_CONNECTED) {
+      Serial.println("Wi-Fi event: associated; waiting for IPv4");
+    } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+      const auto reason = static_cast<wifi_err_reason_t>(info.wifi_sta_disconnected.reason);
+      Serial.printf("Wi-Fi event: disconnected, reason %u %s\n", unsigned(reason),
+                    WiFi.STA.disconnectReasonName(reason));
+    }
+  });
   storageReady = preferences.begin("ltt-management", false);
   if (storageReady) {
     if (preferences.isKey(passwordKey)) preferences.getString(passwordKey, deviceKey, sizeof(deviceKey));
@@ -1023,6 +1048,7 @@ static void managementTask(void *) {
         visibleCount = 0;
         publishWifiScan();
         connectingProfile = -1;
+        wifiAssociatedAt = 0;
         stationWasConnected = stationStarting = false;
         Serial.printf("Wi-Fi mode %d (radio paused)\n", WiFi.getMode());
       } else {
@@ -1091,6 +1117,7 @@ static void managementTask(void *) {
       if (WiFi.getMode() & WIFI_MODE_STA) strlcpy(state.wifiMac, WiFi.macAddress().c_str(), sizeof(state.wifiMac));
       if (apOn) strlcpy(state.apIp, WiFi.softAPIP().toString().c_str(), sizeof(state.apIp));
       state.connected = connected;
+      state.associated = !paused && WiFi.STA.connected();
       if (connected) {
         strlcpy(state.network, WiFi.SSID().c_str(), sizeof(state.network));
         state.rssi = WiFi.RSSI();
@@ -1105,7 +1132,18 @@ static void managementTask(void *) {
   }
 }
 
+DiagnosticSnapshot *allocateDiagnosticSnapshot() {
+  void *storage = heap_caps_malloc_prefer(sizeof(DiagnosticSnapshot), 2,
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (storage) Serial.printf("Diagnostics buffer: %u bytes in %s\n", unsigned(sizeof(DiagnosticSnapshot)),
+                             esp_ptr_external_ram(storage) ? "PSRAM" : "internal RAM");
+  return storage ? new (storage) DiagnosticSnapshot{} : nullptr;
+}
+
 bool setupManagement() {
+  webDiagnostics = allocateDiagnosticSnapshot();
+  if (!webDiagnostics) return false;
   wifiEnableRequests = xQueueCreate(1, sizeof(bool));
   passwordResetRequests = xQueueCreate(1, sizeof(bool));
   radioPauseRequests = xQueueCreate(1, sizeof(bool));

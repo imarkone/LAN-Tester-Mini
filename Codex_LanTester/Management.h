@@ -15,7 +15,7 @@ inline const char *wifiBand(uint8_t channel) {
 struct ManagementState {
   char network[33], hotspot[24], key[accessPasswordLength + 1];
   char wifiIp[16], apIp[16], wifiMac[18], bssid[18], wifiMask[16], wifiGateway[16];
-  bool apOn, connected, wifiEnabled;
+  bool apOn, associated, connected, wifiEnabled;
   int16_t rssi;
   uint8_t channel, savedWifi;
   char savedSsids[wifiCapacity][33];
@@ -70,6 +70,7 @@ struct DiagnosticSnapshot {
 };
 
 bool setupManagement();
+DiagnosticSnapshot *allocateDiagnosticSnapshot();
 void toggleSetupHotspot();
 bool managementState(ManagementState &state);
 

@@ -5,6 +5,7 @@
 #include <Preferences.h>
 #include <lvgl.h>
 #include <esp_heap_caps.h>
+#include <esp_memory_utils.h>
 
 #include "NetworkProbe.h"
 #include "Management.h"
@@ -162,7 +163,10 @@ static lv_obj_t *addressStrip, *pingAddress;
 static lv_obj_t *addressPanel, *arpPanel, *arpProgress, *arpList, *arpIps, *arpMacs;
 static lv_obj_t *portPanel, *portHost, *portMac, *portLabels[servicePortCount];
 static constexpr int arpLineSpace = 14;
-static char arpIpLines[arpCapacity * 16 + 1], arpMacLines[arpCapacity * 18 + 1];
+static constexpr size_t arpIpCapacity = arpCapacity * 16 + 1;
+static constexpr size_t arpMacCapacity = arpCapacity * 18 + 1;
+static char *arpIpLines, *arpMacLines;
+static DiagnosticSnapshot *publishedDiagnostic;
 static size_t arpIpUsed, arpMacUsed;
 static uint16_t arpShown;
 static bool viewingArp, viewingPorts;
@@ -827,7 +831,8 @@ static void footerClick(lv_event_t *event) {
     selectField(PingTarget);
   } else if (action == 2) {
     if (field == PingTarget) {
-      if (startArp()) showArp(true);
+      if (!arpIpLines) setLabel(message, "ARP buffers unavailable");
+      else if (startArp()) showArp(true);
       else setLabel(message, "Check link, IP and mask");
       return;
     }
@@ -1433,7 +1438,8 @@ static void refreshWifiSetup(const ManagementState &state) {
     char status[95];
     if (joined) snprintf(status, sizeof(status), "Connected to %s\nIP: %s", wifiSelected, state.wifiIp);
     else snprintf(status, sizeof(status), "%s\n%s", wifiSelected,
-                  millis() - wifiSavedAt >= 17000 ? "Connection pending." :
+                  state.associated && !strcmp(state.network, wifiSelected) ? "Waiting for DHCP..." :
+                  millis() - wifiSavedAt >= 25000 ? "Connection pending." :
                   wifiJoiningStored ? "Connecting..." : "Saved. Connecting...");
     setLabel(wifiSetupStatus, status);
   }
@@ -1785,9 +1791,9 @@ static void refreshScreen() {
         const auto &entry = arpEntry(arpShown);
         const auto &ip = entry.ip;
         const auto &mac = entry.mac;
-        arpIpUsed += snprintf(arpIpLines + arpIpUsed, sizeof(arpIpLines) - arpIpUsed,
+        arpIpUsed += snprintf(arpIpLines + arpIpUsed, arpIpCapacity - arpIpUsed,
                               "%s%u.%u.%u.%u", arpShown ? "\n" : "", ip[0], ip[1], ip[2], ip[3]);
-        arpMacUsed += snprintf(arpMacLines + arpMacUsed, sizeof(arpMacLines) - arpMacUsed,
+        arpMacUsed += snprintf(arpMacLines + arpMacUsed, arpMacCapacity - arpMacUsed,
                                "%s%02X:%02X:%02X:%02X:%02X:%02X", arpShown ? "\n" : "",
                                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
       }
@@ -1916,12 +1922,21 @@ static void serviceDisplay()
 
 void setup() {
   setupDisplay();
+  arpIpLines = static_cast<char *>(heap_caps_malloc_prefer(arpIpCapacity + arpMacCapacity, 2,
+                                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                                                           MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  if (arpIpLines) {
+    arpMacLines = arpIpLines + arpIpCapacity;
+    Serial.printf("ARP text: %u bytes in %s\n", unsigned(arpIpCapacity + arpMacCapacity),
+                  esp_ptr_external_ram(arpIpLines) ? "PSRAM" : "internal RAM");
+  }
   StatusClock::begin();
   setMotionSensor(false);
   setupTouchSound();
   setupNetwork();
   applyNetwork(staticMode, saved, savedVlan);
-  managementStarted = setupManagement();
+  publishedDiagnostic = allocateDiagnosticSnapshot();
+  managementStarted = publishedDiagnostic && setupManagement();
 }
 
 static const char *applyDiagnosticRequest(const DiagnosticRequest &request) {
@@ -1975,6 +1990,7 @@ static const char *applyDiagnosticRequest(const DiagnosticRequest &request) {
     lv_obj_clear_flag(arpPanel, LV_OBJ_FLAG_HIDDEN);
   }
   if (request.action == DiagnosticAction::Ports) {
+    if (!arpIpLines) return "ARP buffers unavailable.";
     for (uint16_t i = 0; i < arpStats().count; ++i) {
       const auto &entry = arpEntry(i);
       if (memcmp(entry.ip, request.ip, sizeof(entry.ip))) continue;
@@ -2000,6 +2016,7 @@ static const char *applyDiagnosticRequest(const DiagnosticRequest &request) {
     memcpy(target, request.ip, sizeof(target));
     showRunning(true);
   } else {
+    if (!arpIpLines) return "ARP buffers unavailable.";
     if (!startArp()) return "Check Ethernet link, IP and mask.";
     closeManagement();
     lv_obj_scroll_to_x(footerStrip, 0, LV_ANIM_OFF);
@@ -2015,16 +2032,24 @@ static void serviceBatteryLogExport() {
     const int command = Serial.read();
     if (command == 'B' && managementStarted) toggleBatteryTest();
     if (command == 'N') toggleLan();
+    if (command == 'W' && managementStarted) toggleSetupHotspot();
     if (command == 'M') {
       ManagementState radio{};
       if (managementStarted && managementState(radio)) {
         Serial.printf("Management state: %lu ms old, Wi-Fi %s, IP %s, RSSI %d dBm, channel %u, BSSID %s\n",
                       static_cast<unsigned long>(millis() - radio.sampledAt),
-                      radio.connected ? "connected" : "disconnected", radio.wifiIp, radio.rssi, radio.channel, radio.bssid);
+                      radio.connected ? "connected" : radio.associated ? "waiting for DHCP" : "disconnected",
+                      radio.wifiIp, radio.rssi, radio.channel, radio.bssid);
       }
       Serial.printf("System: CPU %d%%, RAM free %lu bytes, PSRAM free %lu bytes\n",
                     systemMetrics.cpuPercent, static_cast<unsigned long>(systemMetrics.ramFree),
                     static_cast<unsigned long>(systemMetrics.psramFree));
+      multi_heap_info_t heap{};
+      heap_caps_get_info(&heap, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+      Serial.printf("HEAP uptime_ms=%lu free=%u largest=%u min_free=%u allocated=%u blocks=%u\n",
+                    static_cast<unsigned long>(millis()), unsigned(heap.total_free_bytes),
+                    unsigned(heap.largest_free_block), unsigned(heap.minimum_free_bytes),
+                    unsigned(heap.total_allocated_bytes), unsigned(heap.allocated_blocks));
     }
     if (command == 'L' && !log) {
       if (!sdMounted || batteryTestActive) {
@@ -2076,7 +2101,7 @@ void loop() {
       publishEthernet(snapshot);
       static uint32_t diagnosticAt;
       if (webAction || !diagnosticAt || millis() - diagnosticAt >= 1000) {
-        static DiagnosticSnapshot diagnostic;
+        auto &diagnostic = *publishedDiagnostic;
         static uint32_t sampled;
         if (!fingerDown && millis() - lastTouchAt >= 250 &&
             (!sampled || (!running && !arpStats().scanning && millis() - sampled >= 4000))) {
