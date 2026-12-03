@@ -454,6 +454,18 @@ static uint16_t checksum(const uint8_t *data, size_t size) {
   return static_cast<uint16_t>(~sum);
 }
 
+static void makeEchoRequest(uint8_t (&request)[sizeof(echo)], uint16_t id, uint16_t sequence) {
+  memset(request, 0, sizeof(request));
+  request[0] = 8;
+  request[4] = id >> 8;
+  request[5] = id;
+  request[6] = sequence >> 8;
+  request[7] = sequence;
+  const uint16_t sum = checksum(request, sizeof(request));
+  request[2] = sum >> 8;
+  request[3] = sum;
+}
+
 static bool openIcmpSocket(int &fd) {
   if (vlanId) {
     fd = openTaggedSocket(SOCK_RAW, IPPROTO_ICMP);
@@ -573,16 +585,7 @@ static void servicePing() {
     return;
   }
   if (awaitingReply || now - sentAt < pingIntervalMs || stable16(SN_TX_FSR) < sizeof(echo)) return;
-  ++echoSeq;
-  memset(echo, 0, sizeof(echo));
-  echo[0] = 8;
-  echo[4] = echoId >> 8;
-  echo[5] = echoId;
-  echo[6] = echoSeq >> 8;
-  echo[7] = echoSeq;
-  const uint16_t sum = checksum(echo, sizeof(echo));
-  echo[2] = sum >> 8;
-  echo[3] = sum;
+  makeEchoRequest(echo, echoId, ++echoSeq);
   sendingReply = false;
   sendEcho(pingTarget, echo, sizeof(echo));
   sentAt = sendStarted;
@@ -646,10 +649,8 @@ const char *startTrace(const uint8_t *target) {
 }
 
 static bool sendTraceProbe(uint8_t ttl) {
-  uint8_t request[8] = {8, 0, 0, 0, uint8_t(traceId >> 8), uint8_t(traceId), 0, ttl};
-  const uint16_t sum = checksum(request, sizeof(request));
-  request[2] = sum >> 8;
-  request[3] = sum;
+  uint8_t request[sizeof(echo)];
+  makeEchoRequest(request, traceId, ttl);
   if (vlanId) {
     const int value = ttl;
     const auto peer = endpoint(trace.target);
@@ -761,16 +762,7 @@ static void serviceTaggedPing() {
     return;
   }
   if (now - sentAt < pingIntervalMs) return;
-  ++echoSeq;
-  memset(echo, 0, sizeof(echo));
-  echo[0] = 8;
-  echo[4] = echoId >> 8;
-  echo[5] = echoId;
-  echo[6] = echoSeq >> 8;
-  echo[7] = echoSeq;
-  const uint16_t sum = checksum(echo, sizeof(echo));
-  echo[2] = sum >> 8;
-  echo[3] = sum;
+  makeEchoRequest(echo, echoId, ++echoSeq);
   const auto address = endpoint(pingTarget);
   sentAt = now;
   awaitingReply = sendto(pingFd, echo, sizeof(echo), 0,
@@ -1007,6 +999,7 @@ static uint32_t dnsStarted;
 static bool dnsReverse;
 
 const DnsLookup &dnsLookup() { return lookup; }
+const uint8_t *ethernetDnsResolver() { return dhcpDns[0] ? dhcpDns : net.address.gateway; }
 
 const char *dnsStatus(DnsState state) {
   static const char *labels[] = {"Ready", "Looking up", "Answer", "No record", "Timeout",
@@ -1059,7 +1052,7 @@ const char *startDnsLookup(bool reverse, const char *target) {
   if (lookup.state == DnsState::Pending || lldpActive || pingRunning || arp.scanning ||
       testingPorts || trace.state == TraceState::Running || dhcpState != DhcpState::Idle) return "LAN busy";
   if (!net.assigned || !net.link || !ethernetEnabled) return "Check Ethernet link and IP";
-  const uint8_t *resolver = dhcpDns[0] ? dhcpDns : net.address.gateway;
+  const uint8_t *resolver = ethernetDnsResolver();
   if (!resolver[0]) return "No Ethernet DNS server";
   const uint16_t id = esp_random();
   uint8_t address[4];
@@ -1134,7 +1127,7 @@ static void serviceDnsLookup() {
 }
 
 static void servicePortPtr() {
-  const uint8_t *dns = dhcpDns[0] ? dhcpDns : net.address.gateway;
+  const uint8_t *dns = ethernetDnsResolver();
   if (!dns[0]) {
     stopPortTest();
     return;

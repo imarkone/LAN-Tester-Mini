@@ -95,6 +95,7 @@ struct DnsLookup {
   DnsState state;
 };
 const DnsLookup &dnsLookup();
+const uint8_t *ethernetDnsResolver();
 const char *dnsStatus(DnsState state);
 bool validDnsTarget(bool reverse, const char *target);
 const char *startDnsLookup(bool reverse, const char *target);

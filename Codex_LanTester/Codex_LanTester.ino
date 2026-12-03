@@ -1525,7 +1525,11 @@ static void refreshManagement() {
       setLabel(dnsInput, length ? input + (length > 32 ? length - 32 : 0) :
                                dnsReverse ? "IPv4 address" : "Hostname");
       lv_obj_set_y(managementText, 55);
-      setLabel(managementText, dnsError ? dnsError : "");
+      const auto *resolver = ethernetDnsResolver();
+      char dnsCaption[45] = "DNS server: unavailable";
+      if (resolver[0]) snprintf(dnsCaption, sizeof(dnsCaption), "DNS server: %u.%u.%u.%u",
+                               resolver[0], resolver[1], resolver[2], resolver[3]);
+      setLabel(managementText, dnsError ? dnsError : dnsCaption);
     } else {
       lv_obj_add_flag(dnsKeyboard, LV_OBJ_FLAG_HIDDEN);
       lv_obj_add_flag(managementPanel, LV_OBJ_FLAG_SCROLLABLE);
@@ -1964,6 +1968,10 @@ static const char *applyDiagnosticRequest(const DiagnosticRequest &request) {
     stopLldp();
     return nullptr;
   }
+  if (request.action == DiagnosticAction::StopArp) {
+    stopArp();
+    return nullptr;
+  }
   if (request.action == DiagnosticAction::DetectSwitch) {
     if (batteryTestActive) return "Stop the battery test first.";
     return startLldp(true) ? nullptr : lldpStatus();
@@ -2130,6 +2138,7 @@ void loop() {
         diagnostic.fullDuplex = net.fullDuplex;
         diagnostic.vlan = savedVlan;
         diagnostic.dns = dnsLookup();
+        memcpy(diagnostic.dnsResolver, ethernetDnsResolver(), sizeof(diagnostic.dnsResolver));
         diagnostic.trace = traceResult();
         diagnostic.battery = batteryVoltage;
         diagnostic.batteryPercent = batteryPercent();

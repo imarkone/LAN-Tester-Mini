@@ -254,12 +254,13 @@ static const char pageStart[] PROGMEM =
   "nav a{border-inline-end:3px solid #ffa545}button{background:#235ba8;cursor:pointer}"
   ".wifi-actions{margin:0}.wifi-actions button:last-child{background:#25384b}"
   ".wifi-scan button,.wifi-save button{width:100%}"
+  "details summary{padding:.75rem 0;cursor:pointer}"
   "fieldset{min-inline-size:0;border:1px solid #25384b;border-radius:.45rem;padding:1rem;margin:1rem 0}"
   "label{display:block;margin:.6rem 0}input,select,button{font:inherit}"
   "input,select{display:block;width:100%;min-height:44px;padding:.45rem .6rem}"
   "table{width:100%;border-collapse:collapse;text-align:left}th,td{padding:.5rem .25rem;border-bottom:1px solid #25384b}"
   "small{color:#b5c6d6}</style><h1>LAN Tester Mini</h1>"
-  "<nav><a href='/'>IP / VLAN</a><a href='/switch'>SWITCH</a><a href='/results'>ARP / PING / INFO</a><a href='/dns'>DNS</a><a href='/trace'>TRACE</a><a href='/wifi'>WI-FI</a></nav>";
+  "<nav><a href='/'>IP / VLAN</a><a href='/switch'>SWITCH</a><a href='/results'>PING / ARP</a><a href='/dns'>DNS</a><a href='/trace'>TRACE</a><a href='/wifi'>WI-FI</a><a href='/info'>INFO</a></nav>";
 
 static const char livePage[] PROGMEM = R"HTML(
 <script>
@@ -372,6 +373,7 @@ static void changeDiagnostic() {
   DiagnosticRequest request{};
   if (action == "ping") request.action = DiagnosticAction::Ping;
   else if (action == "arp") request.action = DiagnosticAction::Arp;
+  else if (action == "stop-arp") request.action = DiagnosticAction::StopArp;
   else if (action == "ports") request.action = DiagnosticAction::Ports;
   else if (action == "cancel") request.action = DiagnosticAction::Cancel;
   else if (action == "detect-switch") request.action = DiagnosticAction::DetectSwitch;
@@ -491,8 +493,9 @@ static void dnsPage() {
   result += dnsStatus(dns.state);
   if (dns.state != DnsState::Idle) {
     result += "<br>Query: " + String(dns.target);
-    result += "<br>DNS server: " + formatIp(dns.resolver);
   }
+  const uint8_t *resolver = dns.state == DnsState::Idle ? data.dnsResolver : dns.resolver;
+  result += "<br>DNS server (Ethernet): " + (resolver[0] ? formatIp(resolver) : String("Unavailable"));
   if (dns.state == DnsState::Answer) {
     if (dns.name[0]) result += "<br>" + String(dns.name);
     for (uint8_t i = 0; i < dns.addressCount; ++i) result += "<br>" + formatIp(dns.addresses[i]);
@@ -581,10 +584,9 @@ static void resultsPage() {
                                    "<br>Last: " + String(data.ping.lastMs) + " ms";
   }
   section += F("</p>");
-  if (data.pingRunning || data.discovery.scanning || data.showPorts) section += diagnosticForm("cancel", "CANCEL");
+  if (data.pingRunning || data.showPorts) section += diagnosticForm("cancel", "CANCEL");
   if (!data.pingRunning && !data.discovery.scanning && !data.portsRunning) {
     section += diagnosticForm("ping", "START PING", formatIp(data.target), true);
-    section += diagnosticForm("arp", "START ARP");
   }
   if (data.showPorts) {
     static const char *states[] = {"PENDING", "TESTING", "OPEN", "CLOSED", "TIMEOUT", "ERROR"};
@@ -596,7 +598,41 @@ static void resultsPage() {
     }
     section += F("</ul>");
   }
-  section += F("<h2>INFO</h2><p>CPU: ");
+  section += F("<h2>ARP</h2><p>");
+  if (data.discovery.scanning) {
+    section += "Scanning " + String(data.discovery.sent) + "/" + String(data.discovery.total) + " &middot; ";
+  }
+  section += String(data.discovery.count) + (data.discovery.listFull ? "+" : "") + " found";
+  section += F("</p>");
+  if (data.discovery.scanning) section += diagnosticForm("stop-arp", "STOP ARP");
+  else if (!data.pingRunning && !data.portsRunning) section += diagnosticForm("arp", "START ARP");
+  section += F("<table><thead><tr><th>IP</th><th>MAC</th><th>TCP</th></tr></thead><tbody>");
+  server.sendContent(section);
+  for (uint16_t i = 0; i < data.discovery.count; ++i) {
+    const auto &entry = data.arp[i];
+    const auto &m = entry.mac;
+    char row[100];
+    snprintf(row, sizeof(row), "<tr><td>%s</td><td>%02X:%02X:%02X:%02X:%02X:%02X</td><td>",
+             formatIp(entry.ip).c_str(), m[0], m[1], m[2], m[3], m[4], m[5]);
+    server.sendContent(row);
+    if (!data.pingRunning && !data.portsRunning && !data.discovery.scanning) {
+      server.sendContent(diagnosticForm("ports", "CHECK PORTS", formatIp(entry.ip)));
+    }
+    server.sendContent(F("</td></tr>"));
+  }
+  server.sendContent(F("</tbody></table>"));
+  if (!fragment) {
+    server.sendContent(F("</main><p><a href='/results'>Refresh</a></p>"));
+    server.sendContent_P(livePage);
+  }
+  server.sendContent("");
+}
+
+static void infoPage() {
+  if (!authorized()) return;
+  auto &data = *webDiagnostics;
+  xQueuePeek(diagnostics, &data, 0);
+  String section = F("<h2>INFO</h2><p>CPU: ");
   section += data.system.cpuPercent >= 0 ? String(int(data.system.cpuPercent)) + "%" : String("Measuring");
   section += "<br>Free internal RAM: " + String(data.system.ramFree / 1024) + " KiB";
   section += " (min " + String(data.system.ramMin / 1024) + " KiB)";
@@ -612,29 +648,17 @@ static void resultsPage() {
   section += "<br>Internal temp: " + (isfinite(data.ambient) ? String(data.ambient, 1) + " C" : String("Unavailable"));
   section += "<br>Internal humidity: " + (isfinite(data.humidity) ? String(data.humidity, 1) + " % RH" : String("Unavailable"));
   section += "<br>External temp (est.): " + (isfinite(data.ambient) ? String(data.ambient + externalTemperatureOffset, 1) + " C" : String("Unavailable"));
-  section += F("</p><h2>ARP</h2><p>");
-  if (data.discovery.scanning) {
-    section += "Scanning " + String(data.discovery.sent) + "/" + String(data.discovery.total) + " &middot; ";
+  section += F("</p>");
+  if (server.arg("live") == "1") {
+    server.send(200, "text/html; charset=utf-8", section);
+    return;
   }
-  section += String(data.discovery.count) + (data.discovery.listFull ? "+" : "") + " found";
-  section += F("</p><table><thead><tr><th>IP</th><th>MAC</th><th>TCP</th></tr></thead><tbody>");
-  server.sendContent(section);
-  for (uint16_t i = 0; i < data.discovery.count; ++i) {
-    const auto &entry = data.arp[i];
-    const auto &m = entry.mac;
-    char row[100];
-    snprintf(row, sizeof(row), "<tr><td>%s</td><td>%02X:%02X:%02X:%02X:%02X:%02X</td><td>",
-             formatIp(entry.ip).c_str(), m[0], m[1], m[2], m[3], m[4], m[5]);
-    server.sendContent(row);
-    if (!data.pingRunning && !data.portsRunning) server.sendContent(diagnosticForm("ports", "CHECK PORTS", formatIp(entry.ip)));
-    server.sendContent(F("</td></tr>"));
-  }
-  server.sendContent(F("</tbody></table>"));
-  if (!fragment) {
-    server.sendContent(F("</main><p><a href='/results'>Refresh</a></p>"));
-    server.sendContent_P(livePage);
-  }
-  server.sendContent("");
+  String html = FPSTR(pageStart);
+  html += F("<main id='live' data-refresh='3500'>");
+  html += section;
+  html += F("</main>");
+  html += FPSTR(livePage);
+  server.send(200, "text/html; charset=utf-8", html);
 }
 
 static void redirectHome() {
@@ -725,12 +749,20 @@ static void wifiPage() {
   html += F("</main><h3>Saved networks</h3>");
   for (uint8_t i = 0; i < wifiCapacity; ++i) {
     if (!profiles[i].ssid[0]) continue;
-    html += F("<form method='post' action='/wifi'><fieldset><legend>");
-    html += htmlText(profiles[i].ssid);
-    html += F("</legend><input type='hidden' name='csrf' value='");
+    const String name = htmlText(profiles[i].ssid);
+    html += F("<fieldset><legend>");
+    html += name;
+    html += F("</legend><form method='post' action='/wifi'><input type='hidden' name='csrf' value='");
     html += csrf;
-    html += "'><div class='wifi-actions'><button name='connect' value='" + htmlText(profiles[i].ssid) + "'>Connect</button>";
-    html += "<button name='forget' value='" + String(i) + "'>Forget network</button></div></fieldset></form>";
+    html += "'><div class='wifi-actions'><button name='connect' value='" + name + "'>Connect</button>";
+    html += "<button name='forget' value='" + String(i) + "'>Forget network</button></div></form>";
+    html += F("<details><summary>Edit password</summary><form method='post' action='/wifi'>"
+              "<input type='hidden' name='csrf' value='");
+    html += csrf;
+    html += "'><input type='hidden' name='edit' value='" + name + "'>";
+    html += F("<label>New Wi-Fi password <input name='password' type='password' maxlength='63' "
+              "minlength='8' autocomplete='new-password' required></label>"
+              "<button>Save password</button></form></details></fieldset>");
   }
   html += F("<form class='wifi-save' method='post' action='/wifi'><fieldset><legend>Add or update network</legend>"
             "<input type='hidden' name='csrf' value='");
@@ -769,12 +801,26 @@ static void changeWifi() {
       return;
     }
   } else {
-    const String ssid = server.arg("ssid"), password = server.arg("password");
-    if (!ssid.length() || ssid.length() > 32 || password.length() > 63 ||
+    const bool edit = server.hasArg("edit");
+    const String ssid = server.arg(edit ? "edit" : "ssid"), password = server.arg("password");
+    if (!ssid.length() || ssid.length() > 32 || password.length() > 63 || (edit && !password.length()) ||
         (password.length() && password.length() < 8) ||
         strlen(ssid.c_str()) != ssid.length() || strlen(password.c_str()) != password.length()) {
       server.send(400, "text/plain", "Check SSID and password length.");
       return;
+    }
+    if (edit) {
+      bool exists = false;
+      for (const auto &profile : profiles) {
+        if (ssid == profile.ssid) {
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) {
+        server.send(409, "text/plain", "Wi-Fi profile no longer saved.");
+        return;
+      }
     }
     ssid.toCharArray(value.ssid, sizeof(value.ssid));
     password.toCharArray(value.password, sizeof(value.password));
@@ -1019,6 +1065,7 @@ static void managementTask(void *) {
   snprintf(hotspot, sizeof(hotspot), "LAN-Tester-%04X", static_cast<unsigned>(ESP.getEfuseMac() & 0xffff));
   server.on("/", HTTP_GET, page);
   server.on("/results", HTTP_GET, resultsPage);
+  server.on("/info", HTTP_GET, infoPage);
   server.on("/switch", HTTP_GET, switchPage);
   server.on("/dns", HTTP_GET, dnsPage);
   server.on("/trace", HTTP_GET, tracePage);

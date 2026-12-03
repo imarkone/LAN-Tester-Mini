@@ -31,7 +31,7 @@ struct EthernetSettings {
 };
 
 enum class DiagnosticAction : uint8_t {
-  Ping, Arp, Ports, Cancel, DetectSwitch, StopSwitch, DnsForward, DnsReverse, Trace, StopTrace
+  Ping, Arp, StopArp, Ports, Cancel, DetectSwitch, StopSwitch, DnsForward, DnsReverse, Trace, StopTrace
 };
 struct DiagnosticRequest {
   DiagnosticAction action;
@@ -54,6 +54,7 @@ struct DiagnosticSnapshot {
   bool switchListening, link, speed100, fullDuplex;
   uint16_t vlan;
   DnsLookup dns;
+  uint8_t dnsResolver[4];
   TraceResult trace;
   uint8_t portTarget[4];
   char portHostname[254];
