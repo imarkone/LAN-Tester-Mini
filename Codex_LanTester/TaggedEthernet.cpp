@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <esp_event.h>
+#include <esp_heap_caps.h>
 #include <esp_netif.h>
 #include <lwip/sockets.h>
 #include <fcntl.h>
@@ -12,6 +13,7 @@ struct Frame {
 };
 
 static QueueHandle_t outgoing;
+static StaticQueue_t outgoingControl;
 static esp_netif_t *interface;
 static bool linkUp;
 
@@ -32,7 +34,12 @@ static void freeFrame(void *, void *buffer) { free(buffer); }
 
 bool startTaggedInterface(const NetworkConfig &config, bool useStatic, const uint8_t *mac) {
   stopTaggedInterface();
-  if (!outgoing) outgoing = xQueueCreate(4, sizeof(Frame));
+  if (!outgoing) {
+    constexpr uint8_t depth = 4;
+    auto *storage = static_cast<uint8_t *>(heap_caps_malloc(depth * sizeof(Frame), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    outgoing = storage ? xQueueCreateStatic(depth, sizeof(Frame), storage, &outgoingControl)
+                       : xQueueCreate(depth, sizeof(Frame));
+  }
   if (!outgoing || esp_netif_init() != ESP_OK) return false;
   const esp_err_t eventLoop = esp_event_loop_create_default();
   if (eventLoop != ESP_OK && eventLoop != ESP_ERR_INVALID_STATE) return false;

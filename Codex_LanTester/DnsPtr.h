@@ -5,6 +5,32 @@
 #include <stdio.h>
 #include <string.h>
 
+inline size_t makeAddressQuery(uint8_t *packet, uint16_t id, const char *host) {
+  const size_t total = strlen(host);
+  if (!total || total > 253) return 0;
+  memset(packet, 0, 12);
+  packet[0] = id >> 8;
+  packet[1] = id;
+  packet[2] = packet[5] = 1;
+  size_t pos = 12;
+  while (*host) {
+    const size_t length = strcspn(host, ".");
+    if (!length || length > 63 || *host == '-' || host[length - 1] == '-') return 0;
+    packet[pos++] = length;
+    for (size_t i = 0; i < length; ++i) {
+      const char ch = host[i];
+      if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == '-')) return 0;
+      packet[pos++] = ch;
+    }
+    host += length;
+    if (*host == '.') ++host;
+  }
+  constexpr uint8_t suffix[] = {0, 0, 1, 0, 1};
+  memcpy(packet + pos, suffix, sizeof(suffix));
+  return pos + sizeof(suffix);
+}
+
 inline uint16_t dnsWord(const uint8_t *packet, size_t offset) {
   return (uint16_t(packet[offset]) << 8) | packet[offset + 1];
 }

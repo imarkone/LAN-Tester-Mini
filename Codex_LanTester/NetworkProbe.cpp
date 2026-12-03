@@ -24,6 +24,10 @@ constexpr uint16_t PACKET_CAPACITY = 576;
 uint8_t packet[PACKET_CAPACITY], mac[6];
 uint32_t xid;
 static uint8_t dhcpDns[4];
+static DnsLookup lookup;
+static void finishDnsLookup(DnsState state);
+static TraceResult trace;
+static void finishTrace(TraceState state);
 static NetworkState net = {{}, "No IP", false, false, false, false};
 static ArpStats arp = {};
 static bool testingPorts;
@@ -33,6 +37,11 @@ static bool vlanReady, vlanSending;
 static uint32_t vlanSentAt;
 static bool vlanDhcpTx, vlanArpTx;
 static uint32_t vlanRxFrames, vlanRxMatching, vlanReportAt;
+static LldpNeighbor neighbor;
+static uint32_t lldpReceivedAt, lldpLifetime;
+static uint32_t lldpStartedAt;
+static bool lldpActive, lldpStopAfterResult;
+static const char *lldpStoppedStatus = "Ready";
 
 struct Reply {
   uint8_t type = 0;
@@ -246,6 +255,12 @@ static Reply offer;
 static uint8_t attempts;
 static uint32_t replyStarted, leaseStarted, leaseSeconds;
 static bool dhcpConfigured;
+static bool ethernetEnabled = true;
+static uint8_t awakePhyMode;
+static constexpr uint16_t phyConfig = 0x002e;
+static constexpr uint8_t phyPowerDown = 0x70;
+
+bool lanEnabled() { return ethernetEnabled; }
 
 static void clearAddress() {
   net.address = {};
@@ -278,6 +293,11 @@ static bool setAddress(const uint8_t *ip, const uint8_t *mask, const uint8_t *ga
   return true;
 }
 
+void ethernetMac(char (&text)[18]) {
+  snprintf(text, sizeof(text), "%02X:%02X:%02X:%02X:%02X:%02X",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
 void setupNetwork() {
   digitalWrite(PIN_CS, HIGH); pinMode(PIN_CS, OUTPUT);
   digitalWrite(PIN_SCK, LOW); pinMode(PIN_SCK, OUTPUT);
@@ -286,6 +306,11 @@ void setupNetwork() {
 }
 
 void applyNetwork(bool useStatic, const NetworkConfig &config, uint16_t vlan) {
+  finishTrace(TraceState::Idle);
+  finishDnsLookup(DnsState::Idle);
+  stopLldp();
+  neighbor = {};
+  lldpStoppedStatus = "Ready";
   stopArp();
   arp = {};
   arp.status = "Idle";
@@ -300,6 +325,10 @@ void applyNetwork(bool useStatic, const NetworkConfig &config, uint16_t vlan) {
   vlanReportAt = millis();
   dhcpState = DhcpState::Idle;
   dhcpConfigured = false;
+  if (!ethernetEnabled) {
+    net.status = "LAN off";
+    return;
+  }
   if (read8(COMMON, 0x0039) != 0x04) {
     net.status = "W5500 unavailable";
     return;
@@ -403,6 +432,7 @@ static void serviceDhcp() {
   }
 }
 static constexpr uint16_t SN_PROTO = 0x0014;
+static constexpr uint16_t SN_TTL = 0x0016;
 static constexpr uint32_t pingIntervalMs = 1000;
 static constexpr uint32_t echoTimeoutMs = 2000;
 static bool pingRunning, awaitingReply;
@@ -424,22 +454,25 @@ static uint16_t checksum(const uint8_t *data, size_t size) {
   return static_cast<uint16_t>(~sum);
 }
 
+static bool openIcmpSocket(int &fd) {
+  if (vlanId) {
+    fd = openTaggedSocket(SOCK_RAW, IPPROTO_ICMP);
+    return fd >= 0;
+  }
+  command(0x10);
+  write8(SOCK0, SN_IR, 0xff);
+  write8(SOCK0, SN_PROTO, 1);
+  write8(SOCK0, SN_MR, 3);
+  if (command(0x01) && read8(SOCK0, SN_SR) == 0x32) return true;
+  command(0x10);
+  return false;
+}
+
 bool startPing(const uint8_t *target) {
+  if (lldpActive || lookup.state == DnsState::Pending || trace.state == TraceState::Running) return false;
   if (!net.assigned || !net.link || pingRunning || arp.scanning || testingPorts ||
       dhcpState != DhcpState::Idle) return false;
-  if (vlanId) {
-    pingFd = openTaggedSocket(SOCK_RAW, IPPROTO_ICMP);
-    if (pingFd < 0) return false;
-  } else {
-    command(0x10);
-    write8(SOCK0, SN_IR, 0xff);
-    write8(SOCK0, SN_PROTO, 1);
-    write8(SOCK0, SN_MR, 3);
-    if (!command(0x01) || read8(SOCK0, SN_SR) != 0x32) {
-      command(0x10);
-      return false;
-    }
-  }
+  if (!openIcmpSocket(pingFd)) return false;
   memcpy(pingTarget, target, sizeof(pingTarget));
   echoId = static_cast<uint16_t>(esp_random());
   echoSeq = 0;
@@ -463,22 +496,30 @@ void stopPing() {
   awaitingReply = false;
 }
 
-static bool receiveEcho() {
+static size_t receiveIcmp(uint8_t (&source)[4]) {
   const uint16_t available = stable16(SN_RX_RSR);
-  if (available < 6) return false;
+  if (available < 6) return 0;
   const uint16_t ptr = read16(SOCK0, SN_RX_RD);
   uint8_t header[6];
   chipRead(SOCK0_RX, ptr, header, sizeof(header));
   const uint16_t length = (uint16_t(header[4]) << 8) | header[5];
-  if (uint32_t(length) + sizeof(header) > available) return false;
+  if (uint32_t(length) + sizeof(header) > available) return 0;
   const bool readable = length >= 8 && length <= sizeof(packet);
   if (readable) chipRead(SOCK0_RX, ptr + sizeof(header), packet, length);
   write16(SOCK0, SN_RX_RD, ptr + sizeof(header) + length);
   write8(SOCK0, SN_CR, 0x40);
-  if (!readable || packet[1] || checksum(packet, length)) return false;
+  if (!readable || checksum(packet, length)) return 0;
+  memcpy(source, header, 4);
+  return length;
+}
+
+static bool receiveEcho() {
+  uint8_t source[4];
+  const size_t length = receiveIcmp(source);
+  if (!length || packet[1]) return false;
   if (packet[0] == 8 && !replyLength) {
     // Opening an ICMP IPRAW socket takes over the W5500 hardware echo responder.
-    memcpy(replyTarget, header, sizeof(replyTarget));
+    memcpy(replyTarget, source, sizeof(replyTarget));
     memcpy(echoReply, packet, length);
     echoReply[0] = 0;
     echoReply[2] = echoReply[3] = 0;
@@ -487,7 +528,7 @@ static bool receiveEcho() {
     echoReply[3] = sum;
     replyLength = length;
   }
-  return packet[0] == 0 && length == sizeof(echo) && !memcmp(header, pingTarget, 4) &&
+  return packet[0] == 0 && length == sizeof(echo) && !memcmp(source, pingTarget, 4) &&
          !memcmp(packet + 4, echo + 4, sizeof(echo) - 4);
 }
 
@@ -556,6 +597,144 @@ static sockaddr_in endpoint(const uint8_t *ip, uint16_t port = 0) {
   return address;
 }
 
+static int traceFd = -1;
+static uint16_t traceId;
+static uint8_t previousTtl;
+static uint32_t traceSentAt;
+static bool traceWaiting;
+
+const TraceResult &traceResult() { return trace; }
+
+const char *traceStatus(TraceState state) {
+  static const char *labels[] = {"Ready", "Tracing", "Destination reached", "Hop limit reached",
+                                 "Destination unreachable", "Stopped", "Network error"};
+  return labels[static_cast<unsigned>(state)];
+}
+
+static void finishTrace(TraceState state) {
+  if (trace.state == TraceState::Running) {
+    if (traceFd >= 0) {
+      closesocket(traceFd);
+      traceFd = -1;
+    } else {
+      command(0x10);
+      write8(SOCK0, SN_TTL, previousTtl);
+    }
+    Serial.printf("TRACE: %s\n", traceStatus(state));
+  }
+  if (state == TraceState::Idle) trace = {};
+  else trace.state = state;
+}
+
+void stopTrace() {
+  if (trace.state == TraceState::Running) finishTrace(TraceState::Stopped);
+}
+
+const char *startTrace(const uint8_t *target) {
+  if (!target[0] || target[0] == 127 || target[0] >= 224) return "Enter a valid IPv4 target";
+  if (trace.state == TraceState::Running || pingRunning || arp.scanning || testingPorts ||
+      lldpActive || lookup.state == DnsState::Pending || dhcpState != DhcpState::Idle) return "LAN busy";
+  if (!net.assigned || !net.link || !ethernetEnabled) return "Check Ethernet link and IP";
+  if (!openIcmpSocket(traceFd)) return "Could not open ICMP socket";
+  if (!vlanId) previousTtl = read8(SOCK0, SN_TTL);
+  trace = {};
+  memcpy(trace.target, target, 4);
+  traceId = esp_random();
+  traceWaiting = false;
+  trace.state = TraceState::Running;
+  return nullptr;
+}
+
+static bool sendTraceProbe(uint8_t ttl) {
+  uint8_t request[8] = {8, 0, 0, 0, uint8_t(traceId >> 8), uint8_t(traceId), 0, ttl};
+  const uint16_t sum = checksum(request, sizeof(request));
+  request[2] = sum >> 8;
+  request[3] = sum;
+  if (vlanId) {
+    const int value = ttl;
+    const auto peer = endpoint(trace.target);
+    return setsockopt(traceFd, IPPROTO_IP, IP_TTL, &value, sizeof(value)) == 0 &&
+           sendto(traceFd, request, sizeof(request), 0, reinterpret_cast<const sockaddr *>(&peer),
+                  sizeof(peer)) == sizeof(request);
+  }
+  if (stable16(SN_TX_FSR) < sizeof(request)) return false;
+  write8(SOCK0, SN_TTL, ttl);
+  chipWrite(SOCK0, SN_DIPR, trace.target, 4);
+  const uint16_t pos = read16(SOCK0, SN_TX_WR);
+  chipWrite(SOCK0_TX, pos, request, sizeof(request));
+  write16(SOCK0, SN_TX_WR, pos + sizeof(request));
+  write8(SOCK0, SN_IR, 0x18);
+  write8(SOCK0, SN_CR, 0x20);
+  return true;
+}
+
+static size_t ipv4HeaderLength(const uint8_t *data, size_t length) {
+  if (length < 20 || (data[0] >> 4) != 4 || data[9] != IPPROTO_ICMP) return 0;
+  const size_t header = (data[0] & 15) * 4;
+  return header >= 20 && header <= length ? header : 0;
+}
+
+static size_t receiveTrace(uint8_t (&source)[4], const uint8_t *&icmp) {
+  icmp = packet;
+  if (!vlanId) return receiveIcmp(source);
+  sockaddr_in from{};
+  socklen_t fromSize = sizeof(from);
+  const int count = recvfrom(traceFd, packet, sizeof(packet), 0,
+                             reinterpret_cast<sockaddr *>(&from), &fromSize);
+  if (count < 28) return 0;
+  const size_t header = ipv4HeaderLength(packet, count);
+  const uint16_t total = dnsWord(packet, 2);
+  if (!header || total > count || total < header + 8 || checksum(packet + header, total - header)) return 0;
+  memcpy(source, &from.sin_addr.s_addr, 4);
+  icmp = packet + header;
+  return total - header;
+}
+
+static void serviceTrace() {
+  if (!net.link || !net.assigned) return finishTrace(TraceState::Error);
+  if (!vlanId && read8(SOCK0, SN_CR)) return;
+  const uint8_t ttl = trace.count + 1;
+  if (!traceWaiting) {
+    if (!sendTraceProbe(ttl)) return finishTrace(TraceState::Error);
+    traceSentAt = millis();
+    traceWaiting = true;
+    return;
+  }
+  uint8_t source[4];
+  const uint8_t *icmp;
+  const size_t length = receiveTrace(source, icmp);
+  bool matched = false;
+  TraceState state = TraceState::Running;
+  if (length >= 8) {
+    if (icmp[0] == 0 && icmp[1] == 0 && !memcmp(source, trace.target, 4)) {
+      matched = dnsWord(icmp, 4) == traceId && dnsWord(icmp, 6) == ttl;
+      if (matched) state = TraceState::Reached;
+    } else if ((icmp[0] == 11 && icmp[1] == 0) || icmp[0] == 3) {
+      const uint8_t *quoted = icmp + 8;
+      const size_t header = ipv4HeaderLength(quoted, length - 8);
+      if (header && length >= 8 + header + 8 && !memcmp(quoted + 16, trace.target, 4)) {
+        const uint8_t *probe = quoted + header;
+        matched = probe[0] == 8 && !probe[1] && dnsWord(probe, 4) == traceId && dnsWord(probe, 6) == ttl;
+        if (matched && icmp[0] == 3) state = TraceState::Unreachable;
+      }
+    }
+  }
+  const uint32_t elapsed = millis() - traceSentAt;
+  if (!matched && elapsed < 1500) return;
+  auto &hop = trace.hops[trace.count++];
+  hop.timeout = !matched;
+  Serial.printf("TRACE hop %u: ", ttl);
+  if (matched) {
+    memcpy(hop.ip, source, 4);
+    hop.ms = elapsed;
+    printIP(hop.ip);
+    Serial.printf(" %u ms\n", hop.ms);
+  } else Serial.println("Timeout");
+  traceWaiting = false;
+  if (state != TraceState::Running) finishTrace(state);
+  else if (trace.count == traceMaxHops) finishTrace(TraceState::HopLimit);
+}
+
 static void serviceTaggedPing() {
   const uint32_t now = millis();
   stats.elapsedMs = now - pingStarted;
@@ -614,6 +793,7 @@ static uint32_t ipv4Number(const uint8_t *ip) {
 }
 
 bool startArp() {
+  if (lldpActive || lookup.state == DnsState::Pending || trace.state == TraceState::Running) return false;
   if (!net.assigned || !net.link || pingRunning || arp.scanning || testingPorts ||
       dhcpState != DhcpState::Idle) return false;
   const uint32_t mask = ipv4Number(net.address.mask), host = ~mask;
@@ -760,6 +940,7 @@ bool portTestRunning() { return testingPorts; }
 const char *portHostName() { return portHostname; }
 
 bool startPortTest(const uint8_t *ip) {
+  if (lldpActive || lookup.state == DnsState::Pending || trace.state == TraceState::Running) return false;
   if (!net.assigned || !net.link || pingRunning || testingPorts ||
       dhcpState != DhcpState::Idle) return false;
   stopArp();
@@ -784,8 +965,175 @@ void stopPortTest() {
 
 PortResult portResult(uint8_t index) { return portResults[index]; }
 
+static bool sendDnsUdp(int &fd, const uint8_t *dns, const uint8_t *query, size_t length) {
+  if (vlanId) {
+    fd = openTaggedSocket(SOCK_DGRAM, IPPROTO_UDP);
+    const auto peer = endpoint(dns, 53);
+    return fd >= 0 && connect(fd, reinterpret_cast<const sockaddr *>(&peer), sizeof(peer)) == 0 &&
+           send(fd, query, length, 0) == static_cast<int>(length);
+  }
+  write8(SOCK0, SN_IR, 0xff);
+  write8(SOCK0, SN_MR, 0x02);
+  write16(SOCK0, SN_PORT, 49152 + esp_random() % 16384);
+  if (!command(0x01) || read8(SOCK0, SN_SR) != 0x22 || stable16(SN_TX_FSR) < length) return false;
+  chipWrite(SOCK0, SN_DIPR, dns, 4);
+  write16(SOCK0, SN_DPORT, 53);
+  const uint16_t pos = read16(SOCK0, SN_TX_WR);
+  chipWrite(SOCK0_TX, pos, query, length);
+  write16(SOCK0, SN_TX_WR, pos + length);
+  write8(SOCK0, SN_CR, 0x20);
+  return true;
+}
+
+static int receiveDnsUdp(int fd, const uint8_t *dns) {
+  if (vlanId) return recv(fd, packet, sizeof(packet), 0);
+  if (read8(SOCK0, SN_CR) || stable16(SN_RX_RSR) < 8) return 0;
+  const uint16_t pos = read16(SOCK0, SN_RX_RD);
+  uint8_t header[8];
+  chipRead(SOCK0_RX, pos, header, sizeof(header));
+  const uint16_t size = dnsWord(header, 6);
+  if (uint32_t(size) + sizeof(header) > stable16(SN_RX_RSR)) return 0;
+  const bool fromResolver = size <= sizeof(packet) && !memcmp(header, dns, 4) && dnsWord(header, 4) == 53;
+  if (fromResolver) chipRead(SOCK0_RX, pos + sizeof(header), packet, size);
+  write16(SOCK0, SN_RX_RD, pos + sizeof(header) + size);
+  write8(SOCK0, SN_CR, 0x40);
+  return fromResolver ? size : 0;
+}
+
+static int dnsFd = -1;
+static uint8_t dnsQuery[272];
+static size_t dnsQuerySize;
+static uint32_t dnsStarted;
+static bool dnsReverse;
+
+const DnsLookup &dnsLookup() { return lookup; }
+
+const char *dnsStatus(DnsState state) {
+  static const char *labels[] = {"Ready", "Looking up", "Answer", "No record", "Timeout",
+                                 "Refused", "Server error", "Truncated reply", "Network error"};
+  return labels[static_cast<unsigned>(state)];
+}
+
+static bool parseDnsIp(const char *text, uint8_t *ip) {
+  for (int i = 0; i < 4; ++i) {
+    unsigned value = 0, digits = 0;
+    while (*text >= '0' && *text <= '9' && digits < 3) {
+      value = value * 10 + (*text++ - '0');
+      ++digits;
+    }
+    if (!digits || value > 255 || *text != (i == 3 ? '\0' : '.')) return false;
+    ip[i] = value;
+    ++text;
+  }
+  return true;
+}
+
+bool validDnsTarget(bool reverse, const char *target) {
+  uint8_t scratch[272];
+  return reverse ? parseDnsIp(target, scratch) : makeAddressQuery(scratch, 0, target) != 0;
+}
+
+static void finishDnsLookup(DnsState state) {
+  if (lookup.state == DnsState::Pending) {
+    if (dnsFd >= 0) {
+      closesocket(dnsFd);
+      dnsFd = -1;
+    } else if (!vlanId) command(0x10);
+    if (state != DnsState::Idle) {
+      Serial.printf("DNS %s: %s", lookup.target, dnsStatus(state));
+      if (state == DnsState::Answer) {
+        if (dnsReverse) Serial.printf(" %s", lookup.name);
+        else for (uint8_t i = 0; i < lookup.addressCount; ++i) {
+          Serial.print(" ");
+          printIP(lookup.addresses[i]);
+        }
+      }
+      Serial.println();
+    }
+  }
+  if (state == DnsState::Idle) lookup = {};
+  else lookup.state = state;
+}
+
+const char *startDnsLookup(bool reverse, const char *target) {
+  if (lookup.state == DnsState::Pending || lldpActive || pingRunning || arp.scanning ||
+      testingPorts || trace.state == TraceState::Running || dhcpState != DhcpState::Idle) return "LAN busy";
+  if (!net.assigned || !net.link || !ethernetEnabled) return "Check Ethernet link and IP";
+  const uint8_t *resolver = dhcpDns[0] ? dhcpDns : net.address.gateway;
+  if (!resolver[0]) return "No Ethernet DNS server";
+  const uint16_t id = esp_random();
+  uint8_t address[4];
+  if (reverse && !parseDnsIp(target, address)) return "Enter a valid IPv4 address";
+  dnsQuerySize = reverse ? makePtrQuery(dnsQuery, id, address) : makeAddressQuery(dnsQuery, id, target);
+  if (!dnsQuerySize) return "Enter a valid hostname";
+  lookup = {};
+  strlcpy(lookup.target, target, sizeof(lookup.target));
+  memcpy(lookup.resolver, resolver, sizeof(lookup.resolver));
+  dnsReverse = reverse;
+  dnsStarted = millis();
+  lookup.state = DnsState::Pending;
+  if (!sendDnsUdp(dnsFd, lookup.resolver, dnsQuery, dnsQuerySize)) finishDnsLookup(DnsState::Error);
+  return nullptr;
+}
+
+static DnsState parseDnsLookup(size_t length) {
+  if (length < 12 || dnsWord(packet, 0) != dnsWord(dnsQuery, 0) ||
+      (dnsWord(packet, 2) & 0xf800) != 0x8000 || dnsWord(packet, 4) != 1) return DnsState::Pending;
+  char requested[254], owner[254], canonical[254];
+  size_t queryPos = 12, endQuestion = 12;
+  if (!readDnsName(dnsQuery, dnsQuerySize, queryPos, requested, sizeof(requested)) ||
+      !readDnsName(packet, length, endQuestion, owner, sizeof(owner)) ||
+      length - endQuestion < 4 || strcasecmp(requested, owner) ||
+      memcmp(packet + endQuestion, dnsQuery + queryPos, 4)) return DnsState::Pending;
+  if (dnsWord(packet, 2) & 0x0200) return DnsState::Truncated;
+  switch (packet[3] & 15) {
+    case 0: break;
+    case 3: return DnsState::NoRecord;
+    case 5: return DnsState::Refused;
+    default: return DnsState::ServerError;
+  }
+  endQuestion += 4;
+  for (unsigned hop = 0; hop < 8; ++hop) {
+    canonical[0] = 0;
+    size_t pos = endQuestion;
+    for (uint16_t remaining = dnsWord(packet, 6); remaining; --remaining) {
+      if (!readDnsName(packet, length, pos, owner, sizeof(owner)) || length - pos < 10) return DnsState::Error;
+      const uint16_t type = dnsWord(packet, pos), cls = dnsWord(packet, pos + 2);
+      const size_t size = dnsWord(packet, pos + 8);
+      pos += 10;
+      if (size > length - pos) return DnsState::Error;
+      const size_t end = pos + size;
+      if (cls == 1 && !strcasecmp(requested, owner)) {
+        if (dnsReverse && type == 12) {
+          if (!readDnsName(packet, length, pos, lookup.name, sizeof(lookup.name)) ||
+              pos != end || !lookup.name[0]) return DnsState::Error;
+          return DnsState::Answer;
+        }
+        if (!dnsReverse && type == 1 && size == 4 && lookup.addressCount < 4) {
+          memcpy(lookup.addresses[lookup.addressCount++], packet + pos, 4);
+        }
+        if (type == 5 && (!readDnsName(packet, length, pos, canonical, sizeof(canonical)) ||
+                          pos != end || !canonical[0])) return DnsState::Error;
+      }
+      pos = end;
+    }
+    if (lookup.addressCount) return DnsState::Answer;
+    if (!canonical[0]) return DnsState::NoRecord;
+    strlcpy(requested, canonical, sizeof(requested));
+  }
+  return DnsState::Error;
+}
+
+static void serviceDnsLookup() {
+  if (!net.link) return finishDnsLookup(DnsState::Error);
+  if (millis() - dnsStarted >= 4000) return finishDnsLookup(DnsState::Timeout);
+  const int count = receiveDnsUdp(dnsFd, lookup.resolver);
+  if (count <= 0) return;
+  const auto status = parseDnsLookup(count);
+  if (status != DnsState::Pending) finishDnsLookup(status);
+}
+
 static void servicePortPtr() {
-  // Tagged and static networks use the Ethernet gateway as their local resolver.
   const uint8_t *dns = dhcpDns[0] ? dhcpDns : net.address.gateway;
   if (!dns[0]) {
     stopPortTest();
@@ -795,48 +1143,14 @@ static void servicePortPtr() {
     ptrStarted = true;
     ptrAt = millis();
     ptrQuerySize = makePtrQuery(ptrQuery, static_cast<uint16_t>(esp_random()), portTarget);
-    if (vlanId) {
-      portFd = openTaggedSocket(SOCK_DGRAM, IPPROTO_UDP);
-      const auto peer = endpoint(dns, 53);
-      if (portFd < 0 || connect(portFd, reinterpret_cast<const sockaddr *>(&peer), sizeof(peer)) != 0 ||
-          send(portFd, ptrQuery, ptrQuerySize, 0) != static_cast<int>(ptrQuerySize)) stopPortTest();
-    } else {
-      write8(SOCK0, SN_IR, 0xff);
-      write8(SOCK0, SN_MR, 0x02);
-      write16(SOCK0, SN_PORT, 49152 + esp_random() % 16384);
-      if (!command(0x01) || read8(SOCK0, SN_SR) != 0x22) {
-        stopPortTest();
-        return;
-      }
-      chipWrite(SOCK0, SN_DIPR, dns, 4);
-      write16(SOCK0, SN_DPORT, 53);
-      const uint16_t pos = read16(SOCK0, SN_TX_WR);
-      chipWrite(SOCK0_TX, pos, ptrQuery, ptrQuerySize);
-      write16(SOCK0, SN_TX_WR, pos + ptrQuerySize);
-      write8(SOCK0, SN_CR, 0x20);
-    }
+    if (!sendDnsUdp(portFd, dns, ptrQuery, ptrQuerySize)) stopPortTest();
     return;
   }
   if (millis() - ptrAt >= 1500) {
     stopPortTest();
     return;
   }
-  int received = 0;
-  if (vlanId) {
-    received = recv(portFd, packet, sizeof(packet), 0);
-  } else if (!read8(SOCK0, SN_CR) && stable16(SN_RX_RSR) >= 8) {
-    const uint16_t pos = read16(SOCK0, SN_RX_RD);
-    uint8_t header[8];
-    chipRead(SOCK0_RX, pos, header, sizeof(header));
-    const uint16_t size = dnsWord(header, 6);
-    if (uint32_t(size) + sizeof(header) > stable16(SN_RX_RSR)) return;
-    if (size <= sizeof(packet) && !memcmp(header, dns, 4) && dnsWord(header, 4) == 53) {
-      chipRead(SOCK0_RX, pos + sizeof(header), packet, size);
-      received = size;
-    }
-    write16(SOCK0, SN_RX_RD, pos + sizeof(header) + size);
-    write8(SOCK0, SN_CR, 0x40);
-  }
+  const int received = receiveDnsUdp(portFd, dns);
   if (received > 0 && parsePtrReply(packet, received, ptrQuery, ptrQuerySize,
                                     portHostname, sizeof(portHostname))) stopPortTest();
   else portHostname[0] = '\0';
@@ -918,7 +1232,8 @@ static void servicePortTest() {
   ++currentPort;
 }
 
-static unsigned dhcpMessage(const uint8_t *frame, size_t length) {
+static unsigned dhcpMessage(const uint8_t *frame, size_t length, bool incoming = false) {
+  static uint8_t requestXid[4];
   if (length < 14 + 20 + 8 + 240 || frame[12] != 8 || frame[13] != 0 ||
       (frame[14] >> 4) != 4 || frame[23] != 17) return 0;
   const size_t udp = 14 + (frame[14] & 15) * 4;
@@ -926,6 +1241,13 @@ static unsigned dhcpMessage(const uint8_t *frame, size_t length) {
   if (frame[udp] || frame[udp + 2] ||
       !((frame[udp + 1] == 67 && frame[udp + 3] == 68) ||
         (frame[udp + 1] == 68 && frame[udp + 3] == 67))) return 0;
+  const uint8_t *bootp = frame + udp + 8;
+  if (memcmp(bootp + 28, mac, 6) || memcmp(bootp + 236, "\x63\x82\x53\x63", 4)) return 0;
+  const size_t udpLength = dnsWord(frame, udp + 4);
+  if (udpLength < 248 || udpLength > length - udp) return 0;
+  length = udp + udpLength;
+  unsigned message = 0;
+  uint8_t resolver[4]{};
   size_t option = udp + 8 + 240;
   while (option < length) {
     const unsigned code = frame[option++];
@@ -934,10 +1256,15 @@ static unsigned dhcpMessage(const uint8_t *frame, size_t length) {
     if (option == length) break;
     const unsigned size = frame[option++];
     if (option + size > length) break;
-    if (code == 53 && size == 1) return frame[option];
+    if (code == 53 && size == 1) message = frame[option];
+    if (code == 6 && size >= 4) memcpy(resolver, frame + option, 4);
     option += size;
   }
-  return 0;
+  if (!incoming && message == 3 && bootp[0] == 1) memcpy(requestXid, bootp + 4, 4);
+  if (incoming && message == 5 && bootp[0] == 2 && !memcmp(requestXid, bootp + 4, 4)) {
+    memcpy(dhcpDns, resolver, 4);
+  }
+  return message;
 }
 
 static bool logVlanArp(const char *direction, const uint8_t *frame, size_t length) {
@@ -953,6 +1280,139 @@ static bool logVlanArp(const char *direction, const uint8_t *frame, size_t lengt
   Serial.printf(" src=%02X:%02X:%02X:%02X:%02X:%02X\n",
                 frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]);
   return true;
+}
+
+static void copyLldpText(char (&out)[64], const uint8_t *input, size_t length) {
+  const size_t count = min(length, sizeof(out) - 1);
+  for (size_t i = 0; i < count; ++i) {
+    out[i] = input[i] >= 32 && input[i] <= 126 ? char(input[i]) : '?';
+  }
+  out[count] = 0;
+}
+
+static void receiveLldp(uint16_t ptr, uint16_t length) {
+  static uint8_t payload[1504];
+  if (length > sizeof(payload)) return;
+  chipRead(SOCK0_RX, ptr, payload, length);
+  LldpNeighbor found{};
+  uint16_t ttl = 0;
+  uint8_t required = 1;
+  bool ended = false;
+  for (size_t offset = 0; offset + 2 <= length;) {
+    const uint8_t type = payload[offset] >> 1;
+    const size_t size = ((payload[offset] & 1) << 8) | payload[offset + 1];
+    offset += 2;
+    if (size > length - offset) return;
+    const uint8_t *value = payload + offset;
+    offset += size;
+    if (required <= 3 && type != required++) return;
+    if (type == 0) {
+      ended = size == 0;
+      break;
+    }
+    if (type == 1 && size < 2) return;
+    if (type == 2) {
+      if (size < 2) return;
+      if (value[0] == 3 && size == 7) {
+        snprintf(found.portId, sizeof(found.portId), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 value[1], value[2], value[3], value[4], value[5], value[6]);
+      } else {
+        copyLldpText(found.portId, value + 1, size - 1);
+      }
+    }
+    if (type == 3) {
+      if (size != 2) return;
+      ttl = (uint16_t(value[0]) << 8) | value[1];
+    }
+    if (type == 4) copyLldpText(found.portDescription, value, size);
+    if (type == 5) copyLldpText(found.name, value, size);
+    if (type == 8 && size >= 12 && value[0] == 5 && value[1] == 1) {
+      memcpy(found.managementIp, value + 2, sizeof(found.managementIp));
+    }
+    if (type == 127 && size == 6 && value[0] == 0 && value[1] == 0x80 &&
+        value[2] == 0xc2 && value[3] == 1) {
+      const uint16_t pvid = (uint16_t(value[4]) << 8) | value[5];
+      if (pvid >= 1 && pvid <= 4094) found.pvid = pvid;
+    }
+  }
+  if (!ended) return;
+  if (!ttl) {
+    if (!strcmp(neighbor.portId, found.portId)) neighbor = {};
+    return;
+  }
+  found.valid = true;
+  if (!neighbor.valid || strcmp(neighbor.name, found.name) || strcmp(neighbor.portId, found.portId) ||
+      strcmp(neighbor.portDescription, found.portDescription)) {
+    Serial.printf("LLDP switch=%s port=%s description=%s\n", found.name, found.portId, found.portDescription);
+  }
+  neighbor = found;
+  lldpReceivedAt = millis();
+  lldpLifetime = uint32_t(ttl) * 1000;
+}
+
+static bool inspectLldp(uint16_t ptr, uint16_t length, const uint8_t (&header)[18]) {
+  const uint8_t prefix[] = {0x01, 0x80, 0xc2, 0x00, 0x00};
+  if (!lldpActive || memcmp(header, prefix, sizeof(prefix)) ||
+      (header[5] != 0x0e && header[5] != 0x03 && header[5] != 0x00)) return false;
+  const uint8_t typeOffset = header[12] == 0x81 && header[13] == 0 ? 16 : 12;
+  if (header[typeOffset] != 0x88 || header[typeOffset + 1] != 0xcc) return false;
+  const uint8_t offset = typeOffset + 4; // Includes the W5500 length prefix.
+  receiveLldp(ptr + offset, length - offset);
+  return true;
+}
+
+bool lldpListening() { return lldpActive; }
+
+bool startLldp(bool stopAfterResult) {
+  if (lldpActive) {
+    if (stopAfterResult) lldpStopAfterResult = true;
+    return true;
+  }
+  if (!ethernetEnabled || (vlanId && !vlanReady)) return false;
+  if (pingRunning || arp.scanning || testingPorts || lookup.state == DnsState::Pending ||
+      trace.state == TraceState::Running || dhcpState != DhcpState::Idle) {
+    lldpStoppedStatus = "LAN busy. Run Detect again.";
+    return false;
+  }
+  if (!vlanId) {
+    write8(SOCK0, SN_IR, 0xff);
+    write8(SOCK0, SN_MR, 0x04);
+    if (!command(0x01) || read8(SOCK0, SN_SR) != 0x42) {
+      command(0x10);
+      lldpStoppedStatus = "Could not open MACRAW";
+      return false;
+    }
+  }
+  neighbor = {};
+  lldpStartedAt = millis();
+  lldpStopAfterResult = stopAfterResult;
+  lldpActive = true;
+  Serial.printf("LLDP listening (%s)\n", vlanId ? "Tagged" : "Untagged");
+  return true;
+}
+
+void stopLldp() {
+  if (!lldpActive) return;
+  if (!vlanId) command(0x10);
+  lldpActive = false;
+  lldpStoppedStatus = "Stopped";
+  Serial.printf("LLDP stopped (%s)\n", vlanId ? "Tagged" : "Untagged");
+}
+
+static void serviceUntaggedLldp() {
+  if (!net.link || read8(SOCK0, SN_CR)) return;
+  const uint16_t available = stable16(SN_RX_RSR);
+  if (available < 2) return;
+  const uint16_t ptr = read16(SOCK0, SN_RX_RD);
+  const uint16_t length = read16(SOCK0_RX, ptr);
+  if (length < 2 || length > available) return;
+  uint8_t header[18];
+  if (length >= 20 && length <= 1520) {
+    chipRead(SOCK0_RX, ptr + 2, header, sizeof(header));
+    inspectLldp(ptr, length, header);
+  }
+  write16(SOCK0, SN_RX_RD, ptr + length);
+  write8(SOCK0, SN_CR, 0x40);
 }
 
 static void serviceVlan() {
@@ -992,7 +1452,8 @@ static void serviceVlan() {
         const uint8_t broadcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
         const bool addressedHere = !memcmp(header, mac, sizeof(mac)) ||
                                    !memcmp(header, broadcast, sizeof(broadcast));
-        if (header[12] == 0x81 && header[13] == 0 && vid == vlanId && ipv4 && addressedHere) {
+        const bool tagged = header[12] == 0x81 && header[13] == 0;
+        if (!inspectLldp(ptr, length, header) && tagged && vid == vlanId && ipv4 && addressedHere) {
           frame = static_cast<uint8_t *>(malloc(length - 6));
           if (frame) {
             memcpy(frame, header, 12);
@@ -1004,7 +1465,7 @@ static void serviceVlan() {
       write16(SOCK0, SN_RX_RD, ptr + length);
       write8(SOCK0, SN_CR, 0x40);
       if (frame) {
-        if (const unsigned message = dhcpMessage(frame, length - 6)) {
+        if (const unsigned message = dhcpMessage(frame, length - 6, true)) {
           Serial.printf("VLAN %u DHCP RX message %u\n", vlanId, message);
         }
         logVlanArp("RX", frame, length - 6);
@@ -1046,7 +1507,46 @@ static void serviceVlan() {
   popTaggedFrame();
 }
 
+bool setLanEnabled(bool enabled) {
+  if (ethernetEnabled == enabled) return true;
+  if (read8(COMMON, 0x0039) != 0x04) return false;
+  const uint8_t mode = enabled ? awakePhyMode : phyPowerDown;
+  if (!enabled) {
+    awakePhyMode = read8(COMMON, phyConfig) & 0x78;
+    finishTrace(TraceState::Idle);
+    finishDnsLookup(DnsState::Idle);
+    stopLldp();
+    stopArp();
+    stopPortTest();
+    stopPing();
+    stopTaggedInterface();
+    command(0x10);
+  }
+  write8(COMMON, phyConfig, mode);
+  delay(1);
+  write8(COMMON, phyConfig, mode | 0x80);
+  const uint8_t actual = read8(COMMON, phyConfig);
+  Serial.printf("LAN %s: PHYCFGR=0x%02X\n", enabled ? "On" : "Off", actual);
+  if ((actual & 0xf8) != (mode | 0x80)) {
+    if (!enabled) {
+      write8(COMMON, phyConfig, awakePhyMode);
+      delay(1);
+      write8(COMMON, phyConfig, awakePhyMode | 0x80);
+    }
+    return false;
+  }
+  ethernetEnabled = enabled;
+  neighbor = {};
+  net = {{}, enabled ? "Waiting for link" : "LAN off", false, false, false, false};
+  vlanReady = vlanSending = dhcpConfigured = false;
+  dhcpState = DhcpState::Idle;
+  arp = {};
+  arp.status = "Idle";
+  return true;
+}
+
 void serviceNetwork() {
+  if (!ethernetEnabled) return;
   static uint32_t lastLinkRead;
   if (millis() - lastLinkRead >= 200) {
     const uint8_t phy = read8(COMMON, 0x002E);
@@ -1056,14 +1556,30 @@ void serviceNetwork() {
     lastLinkRead = millis();
   }
   if (vlanId) serviceVlan();
+  if (lldpActive && !vlanId) serviceUntaggedLldp();
+  if (lldpActive && ((lldpStopAfterResult && neighbor.valid) || millis() - lldpStartedAt >= 65000UL)) {
+    stopLldp();
+    lldpStoppedStatus = neighbor.valid ? "Detection complete" : "No advertisement received";
+  }
+  if (neighbor.valid && (!net.link || millis() - lldpReceivedAt >= lldpLifetime)) neighbor = {};
   if (pingRunning) {
     if (vlanId) serviceTaggedPing();
     else servicePing();
   }
   else if (arp.scanning) serviceArp();
   else if (testingPorts) servicePortTest();
+  else if (lookup.state == DnsState::Pending) serviceDnsLookup();
+  else if (trace.state == TraceState::Running) serviceTrace();
   else if (!vlanId) serviceDhcp();
 }
 
 const NetworkState &networkState() { return net; }
+const LldpNeighbor &lldpNeighbor() { return neighbor; }
+const char *lldpStatus() {
+  if (!ethernetEnabled) return "LAN off";
+  if (vlanId && !vlanReady) return "VLAN interface unavailable";
+  if (!net.link) return "No link";
+  if (lldpActive) return neighbor.valid ? "Listening" : "Waiting for advertisement";
+  return lldpStoppedStatus;
+}
 const PingStats &pingStats() { return stats; }

@@ -12,6 +12,12 @@
 #include "Board_IO.h"
 #include "Display_ST7789.h"
 #include "Touch_CST3530.h"
+#include "StatusClock.h"
+#include <SD.h>
+#include <BLEDevice.h>
+#include <esp_timer.h>
+
+extern SPIClass LCDspi;
 
 #if LV_COLOR_DEPTH != 16
 #error "This example requires LV_COLOR_DEPTH 16."
@@ -31,6 +37,16 @@ static lv_color_t *draw_buf_1 = nullptr;
 static lv_disp_drv_t disp_drv;
 static lv_indev_drv_t indev_drv;
 static bool fingerDown, touchDragged;
+static bool displayDark, wakeRequested, wakeTouch;
+static bool temperatureEnabled = true, bleEnabled;
+static int imuEnabled = -1;
+static uint8_t displayTimeoutMinutes;
+static bool sdMounted;
+static uint32_t sdCapacityMiB;
+static bool batteryTestActive;
+static uint32_t batteryTestStart, batteryTestLast;
+static unsigned long batteryTestId;
+static const char *batteryTestStatus = "";
 static int touchStartX, touchStartY, touchStartPage, swipeDistance;
 static int swipePage = -1;
 static bool swipeFooter;
@@ -89,6 +105,13 @@ static void touch_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
     uint8_t pressed = Touch2_Get_XY(touchpad_x, touchpad_y, strength, &touchpad_cnt, CST3530_LCD_TOUCH_MAX_POINTS);
 
     if (pressed && touchpad_cnt > 0) {
+      if (displayDark || wakeTouch) {
+        wakeRequested = displayDark;
+        wakeTouch = true;
+        lastTouchAt = millis();
+        data->state = LV_INDEV_STATE_REL;
+        return;
+      }
       if (touchpad_x[0] >= LCD_WIDTH) {
         touchpad_x[0] = LCD_WIDTH - 1;
       }
@@ -104,6 +127,8 @@ static void touch_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
     }
   }
 
+  if (wakeTouch || fingerDown) lastTouchAt = millis();
+  wakeTouch = false;
   if (fingerDown && touchStartPage >= 0 && abs(swipeDistance) >= 22) {
     swipeFooter = touchStartY >= 207;
     swipePage = constrain(touchStartPage + (swipeDistance < 0 ? 1 : -1), 0, swipeFooter ? 1 : 2);
@@ -123,6 +148,7 @@ static uint8_t target[4] = {192, 168, 1, 1};
 static bool storageReady, staticMode, editingStatic, running;
 static bool replaceDigits = true;
 static uint8_t selectedOctet;
+static lv_obj_t *clockLabel, *batteryLabel, *wifiLabel;
 static lv_obj_t *statusLine, *linkLine, *fieldLabel, *message, *octetButtons[4][4];
 static lv_obj_t *presets, *digits, *results, *lastResult, *counts, *elapsed;
 static lv_obj_t *dhcpPanel, *dhcpStateLabel;
@@ -141,14 +167,61 @@ static size_t arpIpUsed, arpMacUsed;
 static uint16_t arpShown;
 static bool viewingArp, viewingPorts;
 static lv_obj_t *footer[4];
+static lv_obj_t *vlanTab, *switchTab, *switchButton;
+static lv_obj_t *dnsTab, *dnsModeButton, *dnsActionButton, *dnsKeyboard, *dnsInput;
+static lv_obj_t *traceTab, *traceButton;
+static const char *traceError;
+static bool dnsReverse, dnsNumeric, dnsResultView;
+static char dnsDraft[2][254];
+static const char *dnsError;
+static const char *dnsLetters[] = {
+  "q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "\n",
+  "a", "s", "d", "f", "g", "h", "j", "k", "l", "\n",
+  "z", "x", "c", "v", "b", "n", "m", ".", "-", "\n",
+  "123", "DEL", "CLEAR", ""
+};
+static const char *dnsNumbers[] = {
+  "1", "2", "3", "4", "5", "\n", "6", "7", "8", "9", "0", "\n",
+  ".", "-", "ABC", "DEL", "CLEAR", ""
+};
+static const char *dnsIpKeys[] = {
+  "1", "2", "3", "4", "5", "\n", "6", "7", "8", "9", "0", "\n",
+  ".", "DEL", "CLEAR", ""
+};
 static lv_obj_t *footerStrip, *diagnosticsPage, *settingsPage, *settingsButton, *settingsTabs[5];
-static lv_obj_t *managementPanel, *managementTitle, *managementText;
+static lv_obj_t *managementPanel, *managementTitle, *managementText, *timeoutButton, *batteryTestButton, *passwordResetButton, *powerButtons[6];
+static lv_obj_t *addWifiButton, *savedWifiButton, *wifiSetupPanel, *wifiSetupStatus, *wifiBack, *wifiAction;
+static lv_obj_t *wifiNetworks, *wifiPassword, *wifiKeyboard, *wifiReveal;
+enum class WifiSetup : uint8_t { Closed, Networks, Stored, Password, Result };
+static WifiSetup wifiSetup;
+static WifiScanView wifiOptions;
+static char wifiSelected[33];
+static char storedSsids[wifiCapacity][33];
+static uint8_t storedCount;
+static const char *wifiSetupError;
+static uint32_t wifiSaveId, wifiSavedAt;
+static bool wifiSaving, wifiSelectedSecured, wifiJoiningStored;
 static lv_obj_t *vlanModeButton, *vlanIdInput, *vlanKeyboard, *vlanApplyButton;
 static uint16_t savedVlan;
 static uint16_t draftVlan;
 static bool draftTagged, replaceVlanDigits;
 static constexpr uint32_t accent = 0xFFA545;
-static float batteryVoltage = NAN, ambientTemperature = NAN;
+static float batteryVoltage = NAN, filteredVoltage = NAN, ambientTemperature = NAN, internalHumidity = NAN;
+static uint32_t batterySampleMs;
+
+static int batteryPercent() {
+  if (!isfinite(batteryVoltage) || !isfinite(filteredVoltage)) return -1;
+  static constexpr float volts[] = {3.30f, 3.55f, 3.70f, 3.80f, 3.90f, 4.00f, 4.10f, 4.20f};
+  static constexpr uint8_t percent[] = {0, 10, 20, 40, 60, 75, 90, 100};
+  if (filteredVoltage <= volts[0]) return 0;
+  for (size_t i = 1; i < sizeof(percent); ++i) {
+    if (filteredVoltage <= volts[i]) {
+      const float fraction = (filteredVoltage - volts[i - 1]) / (volts[i] - volts[i - 1]);
+      return lroundf(percent[i - 1] + fraction * (percent[i] - percent[i - 1]));
+    }
+  }
+  return 100;
+}
 static uint8_t managementView;
 static bool managementStarted;
 static constexpr uint32_t background = 0x101820, control = 0x25384B, selected = 0x235BA8;
@@ -192,7 +265,7 @@ static uint8_t *editedValue(Field entry) {
 }
 
 static void refreshEditor() {
-  static const char *names[] = {"IP", "MASK", "GW", "PING TARGET"};
+  static const char *names[] = {"IP", "MASK", "GW", "TARGET"};
   setLabel(fieldLabel, field == BoardIP && editingStatic ? "STATIC" : names[field]);
   if (field == PingTarget) {
     lv_obj_add_flag(addressStrip, LV_OBJ_FLAG_HIDDEN);
@@ -233,7 +306,7 @@ static void selectField(Field next) {
 }
 
 static int currentSwipePage(int y) {
-  if (y >= 207 && !running && !viewingArp && !viewingPorts) {
+  if (y >= 207 && !batteryTestActive && !running && !viewingArp && !viewingPorts) {
     return constrain((lv_obj_get_scroll_x(footerStrip) + 160) / 320, 0, 1);
   }
   if (y >= 32 && y < 69 && field != PingTarget && !managementView && !viewingArp && !viewingPorts) {
@@ -405,7 +478,7 @@ static void serviceManagement() {
       savedVlan = request.vlan;
       applyNetwork(staticMode, saved, savedVlan);
       if (field != PingTarget) selectField(BoardIP);
-      if (staticMode && !savedVlan && !networkState().assigned) error = networkState().status;
+      if (lanEnabled() && staticMode && !savedVlan && !networkState().assigned) error = networkState().status;
     }
     const auto &net = networkState();
     const EthernetSettings snapshot{saved, net.address, staticMode, savedVlan, net.assigned, net.link, net.status};
@@ -414,12 +487,24 @@ static void serviceManagement() {
   }
 }
 
+static void closeWifiSetup() {
+  if (wifiSetup == WifiSetup::Closed) return;
+  wifiSetup = WifiSetup::Closed;
+  wifiSaving = false;
+  lv_dropdown_close(wifiNetworks);
+  lv_textarea_set_text(wifiPassword, "");
+  lv_obj_add_flag(wifiSetupPanel, LV_OBJ_FLAG_HIDDEN);
+}
+
 static void closeManagement() {
+  if (managementView == 6) stopLldp();
+  closeWifiSetup();
   managementView = 0;
   lv_obj_add_flag(managementPanel, LV_OBJ_FLAG_HIDDEN);
 }
 
 static void managementClick(lv_event_t *event) {
+  if (batteryTestActive) return;
   if (touchDragged) return;
   if (running || viewingArp || viewingPorts) return;
   const auto action = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
@@ -428,15 +513,87 @@ static void managementClick(lv_event_t *event) {
     lv_obj_scroll_to_x(footerStrip, 0, LV_ANIM_ON);
     return;
   }
+  if (managementView == 6 && action != 6) stopLldp();
+  if (action != 1) closeWifiSetup();
   managementView = action;
+  lv_obj_scroll_to_y(managementPanel, 0, LV_ANIM_OFF);
+  if (action == 3 || action == 5 || action == 6 || action == 8) lv_obj_add_flag(managementPanel, LV_OBJ_FLAG_SCROLLABLE);
+  else lv_obj_clear_flag(managementPanel, LV_OBJ_FLAG_SCROLLABLE);
   setLabel(managementText, "");
   if (action == 4) {
     draftTagged = savedVlan != 0;
     draftVlan = savedVlan ? savedVlan : 1;
     replaceVlanDigits = true;
   }
+  if (action == 6) startLldp();
+  if (action == 7) {
+    dnsError = nullptr;
+    dnsResultView = dnsLookup().state != DnsState::Idle;
+  }
+  if (action == 8) traceError = nullptr;
   lv_obj_move_foreground(managementPanel);
   lv_obj_clear_flag(managementPanel, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void switchDetectClick(lv_event_t *) {
+  if (lldpListening()) stopLldp();
+  else startLldp();
+}
+
+static void traceClick(lv_event_t *) {
+  if (traceResult().state == TraceState::Running) stopTrace();
+  else {
+    traceError = startTrace(target);
+    if (traceError) requestTouchError();
+  }
+  lv_obj_scroll_to_y(managementPanel, 0, LV_ANIM_OFF);
+}
+
+static void setDnsKeyboard() {
+  const char **keys = dnsReverse ? dnsIpKeys : dnsNumeric ? dnsNumbers : dnsLetters;
+  lv_btnmatrix_set_map(dnsKeyboard, keys);
+  lv_btnmatrix_set_btn_ctrl_all(dnsKeyboard, LV_BTNMATRIX_CTRL_CLICK_TRIG | LV_BTNMATRIX_CTRL_NO_REPEAT);
+}
+
+static void dnsModeClick(lv_event_t *) {
+  dnsReverse = !dnsReverse;
+  dnsNumeric = false;
+  dnsResultView = false;
+  dnsError = nullptr;
+  setDnsKeyboard();
+}
+
+static void dnsActionClick(lv_event_t *) {
+  if (dnsResultView) {
+    dnsResultView = false;
+    return;
+  }
+  const char *input = dnsDraft[dnsReverse];
+  dnsError = !validDnsTarget(dnsReverse, input)
+             ? (dnsReverse ? "Enter a valid IPv4 address" : "Enter a valid hostname")
+             : startDnsLookup(dnsReverse, input);
+  if (dnsError) requestTouchError();
+  else dnsResultView = true;
+}
+
+static void dnsKeyClick(lv_event_t *) {
+  const char *key = lv_btnmatrix_get_btn_text(dnsKeyboard, lv_btnmatrix_get_selected_btn(dnsKeyboard));
+  if (!key) return;
+  char *input = dnsDraft[dnsReverse];
+  const size_t length = strlen(input);
+  dnsError = nullptr;
+  if (!strcmp(key, "DEL")) {
+    if (length) input[length - 1] = 0;
+  } else if (!strcmp(key, "CLEAR")) {
+    input[0] = 0;
+  } else if (!strcmp(key, "ABC") || !strcmp(key, "123")) {
+    dnsNumeric = !dnsNumeric;
+    setDnsKeyboard();
+  } else if (length < (dnsReverse ? 15 : 253)) {
+    input[length] = *key;
+    input[length + 1] = 0;
+  }
+  requestTouchClick();
 }
 
 static void editVlanId(lv_event_t *event) {
@@ -487,6 +644,119 @@ static void hotspotClick(lv_event_t *) {
   if (managementStarted && managementView == 1) toggleSetupHotspot();
 }
 
+static void startWifiScan() {
+  lv_dropdown_close(wifiNetworks);
+  lv_dropdown_set_options_static(wifiNetworks, "Waiting for scan");
+  lv_dropdown_set_selected(wifiNetworks, 0);
+  lv_obj_add_state(wifiNetworks, LV_STATE_DISABLED);
+  wifiSetupError = scanManagementWifi() ? nullptr : "Wi-Fi is busy. Tap RESCAN.";
+}
+
+static void addWifiClick(lv_event_t *) {
+  if (!managementStarted || managementView != 1) return;
+  ManagementState state{};
+  if (!managementState(state) || !state.wifiEnabled) {
+    setLabel(wifiSetupStatus, "Enable Wi-Fi in SETT first.");
+    wifiSetupError = "Enable Wi-Fi in SETT first.";
+    wifiSetup = WifiSetup::Networks;
+  } else {
+    wifiSetup = WifiSetup::Networks;
+    startWifiScan();
+  }
+  lv_obj_clear_flag(wifiSetupPanel, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void savedWifiClick(lv_event_t *) {
+  if (!managementStarted || managementView != 1) return;
+  ManagementState state{};
+  if (!managementState(state)) return;
+  wifiSetup = WifiSetup::Stored;
+  wifiSetupError = nullptr;
+  wifiSelected[0] = 0;
+  storedCount = state.savedWifi;
+  memcpy(storedSsids, state.savedSsids, sizeof(storedSsids));
+  lv_dropdown_close(wifiNetworks);
+  if (storedCount) {
+    char options[sizeof(storedSsids) + 32] = "Choose a saved network";
+    size_t used = strlen(options);
+    for (uint8_t i = 0; i < storedCount; ++i) {
+      options[used++] = '\n';
+      for (const char *name = storedSsids[i]; *name; ++name) {
+        options[used++] = *name == '\n' || *name == '\r' ? ' ' : *name;
+      }
+    }
+    options[used] = 0;
+    lv_dropdown_set_options(wifiNetworks, options);
+    lv_obj_clear_state(wifiNetworks, LV_STATE_DISABLED);
+  } else {
+    lv_dropdown_set_options_static(wifiNetworks, "No saved networks");
+    lv_obj_add_state(wifiNetworks, LV_STATE_DISABLED);
+  }
+  lv_dropdown_set_selected(wifiNetworks, 0);
+  lv_obj_clear_flag(wifiSetupPanel, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void wifiBackClick(lv_event_t *) {
+  if (wifiSaving) return;
+  if (wifiSetup == WifiSetup::Password) {
+    lv_textarea_set_text(wifiPassword, "");
+    lv_dropdown_set_selected(wifiNetworks, 0);
+    wifiSetup = WifiSetup::Networks;
+    wifiSetupError = nullptr;
+  } else closeWifiSetup();
+}
+
+static void wifiNetworkClick(lv_event_t *) {
+  const uint16_t selected = lv_dropdown_get_selected(wifiNetworks);
+  if (wifiSetup == WifiSetup::Stored) {
+    wifiSelected[0] = 0;
+    if (selected && selected <= storedCount) strlcpy(wifiSelected, storedSsids[selected - 1], sizeof(wifiSelected));
+    wifiSetupError = nullptr;
+    return;
+  }
+  if (wifiSetup != WifiSetup::Networks) return;
+  if (!selected || selected > wifiOptions.count) return;
+  strlcpy(wifiSelected, wifiOptions.ssid[selected - 1], sizeof(wifiSelected));
+  wifiSelectedSecured = wifiOptions.secured[selected - 1];
+  lv_textarea_set_text(wifiPassword, "");
+  lv_textarea_set_password_mode(wifiPassword, true);
+  lv_keyboard_set_mode(wifiKeyboard, LV_KEYBOARD_MODE_TEXT_LOWER);
+  wifiSetupError = nullptr;
+  wifiSetup = WifiSetup::Password;
+}
+
+static void wifiRevealClick(lv_event_t *) {
+  lv_textarea_set_password_mode(wifiPassword, !lv_textarea_get_password_mode(wifiPassword));
+}
+
+static void wifiActionClick(lv_event_t *) {
+  if (wifiSetup == WifiSetup::Networks) {
+    ManagementState state{};
+    if (managementState(state) && state.wifiEnabled) startWifiScan();
+    else wifiSetupError = "Enable Wi-Fi in SETT first.";
+  } else if (wifiSetup == WifiSetup::Password && !wifiSaving) {
+    const char *password = lv_textarea_get_text(wifiPassword);
+    const size_t length = strlen(password);
+    if ((wifiSelectedSecured || length) && length < 8) {
+      wifiSetupError = "Password needs at least 8 characters";
+      requestTouchError();
+      return;
+    }
+    wifiSaving = addManagementWifi(wifiSelected, password, ++wifiSaveId);
+    wifiJoiningStored = false;
+    wifiSetupError = wifiSaving ? nullptr : "Wi-Fi is busy. Try again.";
+  } else if (wifiSetup == WifiSetup::Stored && !wifiSaving && wifiSelected[0]) {
+    ManagementState state{};
+    if (!managementState(state) || !state.wifiEnabled) {
+      wifiSetupError = "Enable Wi-Fi in SETT first.";
+      return;
+    }
+    wifiSaving = connectManagementWifi(wifiSelected, ++wifiSaveId);
+    wifiJoiningStored = true;
+    wifiSetupError = wifiSaving ? nullptr : "Wi-Fi is busy. Try again.";
+  } else if (wifiSetup == WifiSetup::Result) closeWifiSetup();
+}
+
 static uint8_t selectedPortHost[4];
 static bool showPortHost(const ArpEntry &entry) {
   if (!startPortTest(entry.ip)) return false;
@@ -522,6 +792,7 @@ static void selectArpHost(lv_event_t *) {
 }
 
 static void footerClick(lv_event_t *event) {
+  if (batteryTestActive) return;
   if (touchDragged) return;
   const auto action = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
   closeManagement();
@@ -606,8 +877,164 @@ static lv_obj_t *makeKeypad(lv_obj_t *screen, const char **keys, int y, int heig
   return obj;
 }
 
+static bool logBatteryTestSample() {
+  float voltage;
+  uint16_t raw;
+  if (!Board_ReadBatteryVoltage(voltage, raw) || !isfinite(voltage) || voltage < 2.0f) return false;
+  File log = SD.open("/battery-test.csv", FILE_APPEND);
+  if (!log) return false;
+  if (!log.size() && !log.println("run_id,utc,elapsed_s,voltage_v,ping_ok,ping_lost")) return false;
+  char utc[24] = "";
+  const time_t now = time(nullptr);
+  tm date{};
+  if (now >= StatusClock::earliestValid && gmtime_r(&now, &date)) {
+    strftime(utc, sizeof(utc), "%Y-%m-%dT%H:%M:%SZ", &date);
+  }
+  const auto &stats = pingStats();
+  char row[128];
+  const int length = snprintf(row, sizeof(row), "%08lx,%s,%lu,%.3f,%lu,%lu\n", batteryTestId, utc,
+                               static_cast<unsigned long>((millis() - batteryTestStart) / 1000),
+                               voltage, static_cast<unsigned long>(stats.replies),
+                               static_cast<unsigned long>(stats.lost));
+  const bool ok = length > 0 && length < sizeof(row) &&
+                  log.write(reinterpret_cast<const uint8_t *>(row), length) == length;
+  log.close();
+  if (ok) Serial.printf("Battery test CSV: %s", row);
+  return ok;
+}
+
+static void stopBatteryTest(const char *status) {
+  stopPing();
+  batteryTestActive = false;
+  batteryTestStatus = status;
+  pauseManagementRadio(false);
+  wakeRequested = displayDark;
+  lastTouchAt = millis();
+  Serial.printf("Battery test: %s\n", status);
+}
+
+static void toggleBatteryTest() {
+  if (batteryTestActive) {
+    stopBatteryTest("Stopped");
+    return;
+  }
+  if (!sdMounted || !managementStarted) {
+    batteryTestStatus = "SD or management unavailable";
+    return;
+  }
+  const auto &net = networkState();
+  if (!net.assigned || !net.link || !net.address.gateway[0] ||
+      !startPing(net.address.gateway)) {
+    batteryTestStatus = "Requires LAN link, IP and GW";
+    return;
+  }
+  batteryTestId = esp_random();
+  batteryTestStart = batteryTestLast = millis();
+  if (!logBatteryTestSample()) {
+    stopPing();
+    batteryTestStatus = "Initial SD write failed";
+    return;
+  }
+  batteryTestActive = true;
+  batteryTestStatus = "Running";
+  pauseManagementRadio(true);
+  displayDark = Board_SetBacklight(0);
+}
+
+static void batteryTestClick(lv_event_t *) {
+  if (!touchDragged) toggleBatteryTest();
+}
+
+static uint32_t passwordResetArmedAt;
+
+static void passwordResetClick(lv_event_t *) {
+  if (touchDragged || !managementStarted || batteryTestActive) return;
+  const uint32_t now = millis();
+  if (passwordResetArmedAt && now - passwordResetArmedAt < 5000) {
+    passwordResetArmedAt = 0;
+    requestPasswordReset();
+  } else passwordResetArmedAt = now;
+}
+
+static bool setMotionSensor(bool enabled) {
+  // QMI8658 at 0x6B, CTRL7 enables accelerometer (bit 0) and gyroscope (bit 1).
+  Wire.beginTransmission(0x6b);
+  Wire.write(0x08);
+  Wire.write(enabled ? 0x03 : 0x00);
+  if (Wire.endTransmission() != 0) return false;
+  imuEnabled = enabled;
+  return true;
+}
+
+static SystemMetrics systemMetrics{-1, 0, 0, 0};
+
+static void sampleSystemMetrics() {
+  static uint32_t previousTime, previousIdle;
+  const uint32_t now = static_cast<uint32_t>(esp_timer_get_time());
+  const uint32_t elapsed = now - previousTime;
+  if (elapsed < 1000000) return;
+  const uint32_t idle = static_cast<uint32_t>(ulTaskGetIdleRunTimeCounter());
+  if (previousTime) {
+    const uint32_t idlePercent = static_cast<uint64_t>(idle - previousIdle) * 100 / elapsed;
+    systemMetrics.cpuPercent = 100 - min<uint32_t>(100, idlePercent);
+  }
+  previousTime = now;
+  previousIdle = idle;
+  systemMetrics.ramFree = ESP.getFreeHeap();
+  systemMetrics.ramMin = ESP.getMinFreeHeap();
+  systemMetrics.psramFree = ESP.getFreePsram();
+}
+
+static void toggleLan() {
+  if (batteryTestActive || running || viewingArp || viewingPorts) return;
+  const bool enable = !lanEnabled();
+  if (setLanEnabled(enable) ? enable : lanEnabled()) applyNetwork(staticMode, saved, savedVlan);
+}
+
+static void powerClick(lv_event_t *event) {
+  if (touchDragged || batteryTestActive) return;
+  const auto action = reinterpret_cast<uintptr_t>(lv_event_get_user_data(event));
+  switch (action) {
+    case 0:
+      displayDark = Board_SetBacklight(0);
+      break;
+    case 1: {
+      ManagementState radio{};
+      if (managementStarted && managementState(radio)) setManagementWifiEnabled(!radio.wifiEnabled);
+      break;
+    }
+    case 2:
+      if (bleEnabled) {
+        BLEDevice::deinit(false);
+        bleEnabled = false;
+      } else bleEnabled = BLEDevice::init("LAN Tester Mini");
+      break;
+    case 3:
+      temperatureEnabled = !temperatureEnabled;
+      if (!temperatureEnabled) ambientTemperature = internalHumidity = NAN;
+      break;
+    case 4:
+      setMotionSensor(imuEnabled != 1);
+      break;
+    case 5:
+      toggleLan();
+      break;
+  }
+}
+
+static void changeDisplayTimeout(lv_event_t *) {
+  if (touchDragged) return;
+  displayTimeoutMinutes = displayTimeoutMinutes == 0 ? 5 : displayTimeoutMinutes == 5 ? 15 : 0;
+  lastTouchAt = millis();
+  if (storageReady) preferences.putUChar("display-timeout", displayTimeoutMinutes);
+}
+
 static void createEditor() {
   storageReady = preferences.begin("lan-tester", false);
+  if (storageReady) {
+    const uint8_t savedTimeout = preferences.getUChar("display-timeout", 0);
+    if (savedTimeout == 5 || savedTimeout == 15) displayTimeoutMinutes = savedTimeout;
+  }
   uint8_t record[15];
   if (storageReady && preferences.isKey("net")) {
     const size_t length = preferences.getBytesLength("net");
@@ -633,9 +1060,14 @@ static void createEditor() {
   lv_obj_clear_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_set_style_bg_color(screen, lv_color_hex(background), 0);
   linkLine = makeLabel(screen, "", 4, 0, &lv_font_montserrat_14);
-  statusLine = makeLabel(screen, "", 4, 16, &lv_font_montserrat_14, 0xB5C6D6);
-  fieldLabel = makeLabel(screen, "", 0, 0, &lv_font_montserrat_14, 0xB5C6D6);
-  lv_obj_align(fieldLabel, LV_ALIGN_TOP_RIGHT, -5, 0);
+  clockLabel = makeLabel(screen, "--:--", 139, 0, &lv_font_montserrat_14);
+  batteryLabel = makeLabel(screen, "Batt: --%", 183, 0, &lv_font_montserrat_14);
+  wifiLabel = makeLabel(screen, "WiFi: --%", 254, 1, &lv_font_montserrat_12);
+  statusLine = makeLabel(screen, "", 4, 16, &lv_font_montserrat_12, 0xB5C6D6);
+  lv_label_set_long_mode(statusLine, LV_LABEL_LONG_CLIP);
+  lv_obj_set_width(statusLine, 254);
+  fieldLabel = makeLabel(screen, "", 0, 0, &lv_font_montserrat_12, 0xB5C6D6);
+  lv_obj_align(fieldLabel, LV_ALIGN_TOP_RIGHT, -4, 16);
   message = makeLabel(screen, "", 4, 16, &lv_font_montserrat_14, 0xF2C775);
   lv_obj_t *address = addressPanel = lv_obj_create(screen);
   lv_obj_remove_style_all(address);
@@ -765,10 +1197,18 @@ static void createEditor() {
     footer[i] = makeButton(diagnosticsPage, captions[i], positions[i], 0, widths[i] - (i == 3 ? 5 : 0), 33,
                            footerClick, reinterpret_cast<void *>(i), &lv_font_montserrat_14);
   }
-  static const char *settingsNames[] = {"BACK", "WI-FI", "WEB", "INFO", "VLAN"};
+  vlanTab = makeButton(diagnosticsPage, "VLAN", 186, 0, 54, 33,
+                       managementClick, reinterpret_cast<void *>(4), &lv_font_montserrat_14);
+  switchTab = makeButton(diagnosticsPage, "SWITCH", 242, 0, 73, 33,
+                         managementClick, reinterpret_cast<void *>(6), &lv_font_montserrat_14);
+  dnsTab = makeButton(diagnosticsPage, "DNS", 207, 0, 45, 33,
+                      managementClick, reinterpret_cast<void *>(7), &lv_font_montserrat_14);
+  traceTab = makeButton(diagnosticsPage, "TRACE", 254, 0, 61, 33,
+                        managementClick, reinterpret_cast<void *>(8), &lv_font_montserrat_14);
+  static const char *settingsNames[] = {"BACK", "WI-FI", "WEB", "INFO", "SETT"};
   for (uintptr_t i = 0; i < 5; ++i) {
     settingsTabs[i] = makeButton(settingsPage, settingsNames[i], 5 + i * 63, 0, 61, 33,
-                                 managementClick, reinterpret_cast<void *>(i), &lv_font_montserrat_14);
+                                 managementClick, reinterpret_cast<void *>(i == 4 ? 5 : i), &lv_font_montserrat_14);
   }
   for (auto *page : {diagnosticsPage, settingsPage}) {
     lv_obj_t *mark = lv_obj_create(page);
@@ -784,14 +1224,44 @@ static void createEditor() {
   lv_obj_clear_flag(managementPanel, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_set_pos(managementPanel, 0, 33);
   lv_obj_set_size(managementPanel, 320, 173);
+  lv_obj_set_scroll_dir(managementPanel, LV_DIR_VER);
+  lv_obj_set_scrollbar_mode(managementPanel, LV_SCROLLBAR_MODE_AUTO);
   lv_obj_set_style_bg_color(managementPanel, lv_color_hex(background), 0);
   lv_obj_set_style_bg_opa(managementPanel, LV_OPA_COVER, 0);
   managementTitle = makeLabel(managementPanel, "", 8, 5, &lv_font_montserrat_28);
   managementText = makeLabel(managementPanel, "", 8, 43, &lv_font_montserrat_14);
+  switchButton = makeButton(managementPanel, "DETECT", 214, 6, 97, 32,
+                            switchDetectClick, nullptr, &lv_font_montserrat_14);
+  lv_obj_add_flag(switchButton, LV_OBJ_FLAG_HIDDEN);
+  traceButton = makeButton(managementPanel, "START", 214, 6, 97, 32,
+                           traceClick, nullptr, &lv_font_montserrat_14);
+  lv_obj_add_flag(traceButton, LV_OBJ_FLAG_HIDDEN);
+  timeoutButton = makeButton(managementPanel, "Display timeout: Off", 8, 39, 260, 32,
+                             changeDisplayTimeout, nullptr, &lv_font_montserrat_14);
+  lv_obj_add_flag(timeoutButton, LV_OBJ_FLAG_HIDDEN);
+  batteryTestButton = makeButton(managementPanel, "Start battery test", 8, 74, 260, 32,
+                                 batteryTestClick, nullptr, &lv_font_montserrat_14);
+  lv_obj_add_flag(batteryTestButton, LV_OBJ_FLAG_HIDDEN);
+  static const char *powerCaptions[] = {"Display off", "WiFi", "BT", "Temp sensor", "Motion sensor", "LAN"};
+  for (uintptr_t i = 0; i < 6; ++i) {
+    powerButtons[i] = makeButton(managementPanel, powerCaptions[i], 8 + 152 * (i % 2),
+                                  110 + 35 * (i / 2), 145, 32, powerClick,
+                                  reinterpret_cast<void *>(i), &lv_font_montserrat_14);
+    lv_obj_add_flag(powerButtons[i], LV_OBJ_FLAG_HIDDEN);
+  }
+  passwordResetButton = makeButton(managementPanel, "Reset password", 8, 145, 200, 28,
+                                  passwordResetClick, nullptr, &lv_font_montserrat_14);
+  lv_obj_add_flag(passwordResetButton, LV_OBJ_FLAG_HIDDEN);
   lv_obj_set_width(managementText, 302);
   lv_obj_set_style_text_line_space(managementText, 4, 0);
-  settingsButton = makeButton(managementPanel, "START SETUP AP", 8, 132, 210, 37,
+  settingsButton = makeButton(managementPanel, "START SETUP AP", 5, 132, 132, 37,
                               hotspotClick, nullptr, &lv_font_montserrat_14);
+  addWifiButton = makeButton(managementPanel, "ADD WI-FI", 141, 132, 92, 37,
+                             addWifiClick, nullptr, &lv_font_montserrat_14);
+  savedWifiButton = makeButton(managementPanel, "SAVED", 237, 132, 78, 37,
+                               savedWifiClick, nullptr, &lv_font_montserrat_14);
+  lv_obj_add_flag(addWifiButton, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_add_flag(savedWifiButton, LV_OBJ_FLAG_HIDDEN);
   vlanModeButton = makeButton(managementPanel, "Untagged", 4, 27, 110, 32,
                                toggleVlan, nullptr, &lv_font_montserrat_14);
   vlanIdInput = makeLabel(managementPanel, "1", 126, 26, &lv_font_montserrat_28);
@@ -803,6 +1273,49 @@ static void createEditor() {
                                   "7", "8", "9", "\n", "DEL", "0", ""};
   vlanKeyboard = makeKeypad(managementPanel, vlanKeys, 62, 110, editVlanId);
   lv_obj_add_flag(vlanKeyboard, LV_OBJ_FLAG_HIDDEN);
+  dnsModeButton = makeButton(managementPanel, "NAME > IP", 4, 3, 138, 30,
+                             dnsModeClick, nullptr, &lv_font_montserrat_14);
+  dnsActionButton = makeButton(managementPanel, "LOOKUP", 216, 3, 99, 30,
+                               dnsActionClick, nullptr, &lv_font_montserrat_14);
+  dnsInput = makeLabel(managementPanel, "", 8, 39, &lv_font_montserrat_14);
+  lv_obj_set_width(dnsInput, 303);
+  lv_label_set_long_mode(dnsInput, LV_LABEL_LONG_CLIP);
+  dnsKeyboard = makeKeypad(managementPanel, dnsLetters, 73, 100, dnsKeyClick);
+  for (auto *obj : {dnsModeButton, dnsActionButton, dnsInput, dnsKeyboard}) {
+    lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+  }
+  wifiSetupPanel = lv_obj_create(managementPanel);
+  lv_obj_remove_style_all(wifiSetupPanel);
+  lv_obj_set_size(wifiSetupPanel, 320, 173);
+  lv_obj_set_style_bg_color(wifiSetupPanel, lv_color_hex(background), 0);
+  lv_obj_set_style_bg_opa(wifiSetupPanel, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(wifiSetupPanel, LV_OBJ_FLAG_SCROLLABLE);
+  wifiBack = makeButton(wifiSetupPanel, "BACK", 4, 3, 70, 30, wifiBackClick, nullptr, &lv_font_montserrat_14);
+  wifiAction = makeButton(wifiSetupPanel, "RESCAN", 200, 3, 115, 30,
+                          wifiActionClick, nullptr, &lv_font_montserrat_14);
+  wifiReveal = makeButton(wifiSetupPanel, "SHOW", 119, 3, 77, 30,
+                          wifiRevealClick, nullptr, &lv_font_montserrat_14);
+  wifiNetworks = lv_dropdown_create(wifiSetupPanel);
+  lv_obj_set_pos(wifiNetworks, 5, 37);
+  lv_obj_set_width(wifiNetworks, 310);
+  lv_obj_add_event_cb(wifiNetworks, wifiNetworkClick, LV_EVENT_VALUE_CHANGED, nullptr);
+  wifiPassword = lv_textarea_create(wifiSetupPanel);
+  lv_obj_set_pos(wifiPassword, 5, 36);
+  lv_obj_set_size(wifiPassword, 310, 29);
+  lv_obj_set_style_pad_ver(wifiPassword, 3, 0);
+  lv_textarea_set_one_line(wifiPassword, true);
+  lv_textarea_set_max_length(wifiPassword, 63);
+  lv_textarea_set_placeholder_text(wifiPassword, "Wi-Fi password");
+  lv_textarea_set_password_show_time(wifiPassword, 0);
+  wifiSetupStatus = makeLabel(wifiSetupPanel, "", 7, 67, &lv_font_montserrat_14);
+  lv_obj_set_width(wifiSetupStatus, 306);
+  wifiKeyboard = lv_keyboard_create(wifiSetupPanel);
+  lv_obj_set_size(wifiKeyboard, 320, 86);
+  lv_obj_align(wifiKeyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
+  lv_keyboard_set_textarea(wifiKeyboard, wifiPassword);
+  lv_obj_add_event_cb(wifiKeyboard, wifiActionClick, LV_EVENT_READY, nullptr);
+  lv_obj_add_event_cb(wifiKeyboard, wifiBackClick, LV_EVENT_CANCEL, nullptr);
+  lv_obj_add_flag(wifiSetupPanel, LV_OBJ_FLAG_HIDDEN);
   lv_obj_add_flag(managementPanel, LV_OBJ_FLAG_HIDDEN);
   lv_obj_update_layout(screen);
   Serial.printf("Layout %dx%d; keypad %dx%d; footer height %d\n",
@@ -811,7 +1324,8 @@ static void createEditor() {
   refreshEditor();
 }
 
-static bool readAmbientTemperature(float &temperature) {
+static void readInternalClimate(float &temperature, float &humidity) {
+  temperature = humidity = NAN;
   // SHTC3 sequence from the Waveshare board example.
   constexpr uint8_t sensor = 0x70;
   auto command = [](uint16_t value) {
@@ -820,35 +1334,158 @@ static bool readAmbientTemperature(float &temperature) {
     Wire.write(value & 0xff);
     return Wire.endTransmission() == 0;
   };
-  if (!command(0x3517)) return false;
+  if (!command(0x3517)) return;
   delayMicroseconds(240);
   if (!command(0x7866)) {
     command(0xB098);
-    return false;
+    return;
   }
   delay(20);
   const size_t received = Wire.requestFrom(sensor, static_cast<uint8_t>(6));
   uint8_t data[6] = {};
   for (size_t i = 0; i < received && i < sizeof(data); ++i) data[i] = Wire.read();
   command(0xB098);
-  if (received != sizeof(data)) return false;
-  uint8_t crc = 0xff;
-  for (uint8_t i = 0; i < 2; ++i) {
-    crc ^= data[i];
-    for (uint8_t bit = 0; bit < 8; ++bit) crc = (crc & 0x80) ? (crc << 1) ^ 0x31 : crc << 1;
+  if (received != sizeof(data)) return;
+  const auto validWord = [](const uint8_t *word) {
+    uint8_t crc = 0xff;
+    for (uint8_t i = 0; i < 2; ++i) {
+      crc ^= word[i];
+      for (uint8_t bit = 0; bit < 8; ++bit) crc = (crc & 0x80) ? (crc << 1) ^ 0x31 : crc << 1;
+    }
+    return crc == word[2];
+  };
+  if (validWord(data)) temperature = -45.0f + 175.0f * ((uint16_t(data[0]) << 8) | data[1]) / 65535.0f;
+  if (validWord(data + 3)) {
+    humidity = 100.0f * ((uint16_t(data[3]) << 8) | data[4]) / 65535.0f;
+    static bool reported;
+    if (!reported) {
+      Serial.printf("Internal humidity: %.1f %% RH\n", humidity);
+      if (isfinite(temperature)) {
+        Serial.printf("Internal temp: %.1f C; External temp (est.): %.1f C\n",
+                      temperature, temperature + externalTemperatureOffset);
+      }
+      reported = true;
+    }
   }
-  if (crc != data[2]) return false;
-  const uint16_t raw = (uint16_t(data[0]) << 8) | data[1];
-  temperature = -45.0f + 175.0f * raw / 65535.0f;
-  return true;
+}
+
+static void refreshWifiSetup(const ManagementState &state) {
+  if (wifiSetup == WifiSetup::Closed) return;
+  WifiSaveResult save{};
+  if (readWifiSave(save) && wifiSaving && save.request == wifiSaveId) {
+    wifiSaving = false;
+    wifiSetupError = save.error;
+    if (!save.error) {
+      lv_textarea_set_text(wifiPassword, "");
+      wifiSetup = WifiSetup::Result;
+      wifiSavedAt = millis();
+    }
+  }
+  const bool password = wifiSetup == WifiSetup::Password;
+  for (auto *obj : {wifiReveal, wifiPassword, wifiKeyboard}) {
+    if (password) lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+  }
+  const bool choosing = wifiSetup == WifiSetup::Networks;
+  const bool stored = wifiSetup == WifiSetup::Stored;
+  if (choosing || stored) lv_obj_clear_flag(wifiNetworks, LV_OBJ_FLAG_HIDDEN);
+  else lv_obj_add_flag(wifiNetworks, LV_OBJ_FLAG_HIDDEN);
+  for (auto *button : {wifiBack, wifiAction}) {
+    if (wifiSaving) lv_obj_add_state(button, LV_STATE_DISABLED);
+    else lv_obj_clear_state(button, LV_STATE_DISABLED);
+  }
+  if (stored && !wifiSelected[0]) lv_obj_add_state(wifiAction, LV_STATE_DISABLED);
+  setLabel(lv_obj_get_child(wifiAction, 0),
+           choosing ? "RESCAN" : stored ? "CONNECT" : password ? "SAVE & JOIN" : "DONE");
+  if (choosing) {
+    const uint16_t revision = wifiOptions.revision;
+    if (readWifiScan(wifiOptions) && wifiOptions.revision != revision) {
+      if (wifiOptions.status == WifiScan::Done && wifiOptions.count) {
+        char options[sizeof(wifiOptions.ssid) + 32] = "Choose a network";
+        size_t used = strlen(options);
+        for (uint8_t i = 0; i < wifiOptions.count; ++i) {
+          options[used++] = '\n';
+          for (const char *name = wifiOptions.ssid[i]; *name; ++name) {
+            options[used++] = *name == '\n' || *name == '\r' ? ' ' : *name;
+          }
+        }
+        options[used] = 0;
+        lv_dropdown_set_options(wifiNetworks, options);
+        lv_obj_clear_state(wifiNetworks, LV_STATE_DISABLED);
+      } else {
+        const char *status = wifiOptions.status == WifiScan::Done ? "No networks found" :
+                             wifiOptions.status == WifiScan::Failed ? "Scan failed" : "Scanning...";
+        lv_dropdown_set_options_static(wifiNetworks, status);
+        lv_obj_add_state(wifiNetworks, LV_STATE_DISABLED);
+      }
+      lv_dropdown_set_selected(wifiNetworks, 0);
+    }
+    setLabel(wifiSetupStatus, wifiSetupError ? wifiSetupError :
+             wifiOptions.status == WifiScan::Done && wifiOptions.count ? "Select the Wi-Fi network to add." : "");
+  } else if (stored) {
+    setLabel(wifiSetupStatus, wifiSetupError ? wifiSetupError :
+             wifiSaving ? "Connecting..." : storedCount ? "Choose a profile, then tap CONNECT." : "");
+  } else if (password) {
+    setLabel(lv_obj_get_child(wifiReveal, 0), lv_textarea_get_password_mode(wifiPassword) ? "SHOW" : "HIDE");
+    setLabel(wifiSetupStatus, wifiSaving ? "Saving..." : wifiSetupError ? wifiSetupError : wifiSelected);
+  } else {
+    const bool joined = state.connected && !strcmp(state.network, wifiSelected) && millis() - wifiSavedAt >= 600;
+    char status[95];
+    if (joined) snprintf(status, sizeof(status), "Connected to %s\nIP: %s", wifiSelected, state.wifiIp);
+    else snprintf(status, sizeof(status), "%s\n%s", wifiSelected,
+                  millis() - wifiSavedAt >= 17000 ? "Connection pending." :
+                  wifiJoiningStored ? "Connecting..." : "Saved. Connecting...");
+    setLabel(wifiSetupStatus, status);
+  }
 }
 
 static void refreshManagement() {
   if (!managementView) return;
   ManagementState state{};
   if (managementStarted) managementState(state);
-  static const char *titles[] = {"", "WI-FI", "WEB", "INFO", ""};
+  for (auto *button : {addWifiButton, savedWifiButton}) {
+    if (managementStarted && managementView == 1) lv_obj_clear_flag(button, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(button, LV_OBJ_FLAG_HIDDEN);
+  }
+  if (managementView == 1) refreshWifiSetup(state);
+  static const char *titles[] = {"", "WI-FI", "WEB", "INFO", "", "SETTINGS", "SWITCH", "", "TRACE"};
   setLabel(managementTitle, titles[managementView]);
+  if (managementView == 6) lv_obj_clear_flag(switchButton, LV_OBJ_FLAG_HIDDEN);
+  else lv_obj_add_flag(switchButton, LV_OBJ_FLAG_HIDDEN);
+  if (managementView == 8) lv_obj_clear_flag(traceButton, LV_OBJ_FLAG_HIDDEN);
+  else lv_obj_add_flag(traceButton, LV_OBJ_FLAG_HIDDEN);
+  if (managementView != 7) {
+    for (auto *obj : {dnsModeButton, dnsActionButton, dnsInput, dnsKeyboard}) lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+  }
+  if (managementView == 2 && (state.connected || state.apOn) && state.key[0]) {
+    lv_obj_clear_flag(passwordResetButton, LV_OBJ_FLAG_HIDDEN);
+    const bool armed = passwordResetArmedAt && millis() - passwordResetArmedAt < 5000;
+    setLabel(lv_obj_get_child(passwordResetButton, 0), armed ? "Confirm reset" : "Reset password");
+  } else {
+    lv_obj_add_flag(passwordResetButton, LV_OBJ_FLAG_HIDDEN);
+    passwordResetArmedAt = 0;
+  }
+  for (auto *button : powerButtons) {
+    if (managementView == 5) lv_obj_clear_flag(button, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(button, LV_OBJ_FLAG_HIDDEN);
+  }
+  if (managementView == 5) {
+    setLabel(lv_obj_get_child(powerButtons[1], 0), state.wifiEnabled ? "WiFi: On" : "WiFi: Off");
+    setLabel(lv_obj_get_child(powerButtons[2], 0), bleEnabled ? "BT LE: On" : "BT LE: Off");
+    setLabel(lv_obj_get_child(powerButtons[3], 0), temperatureEnabled ? "Temp sensor: On" : "Temp sensor: Off");
+    setLabel(lv_obj_get_child(powerButtons[5], 0), lanEnabled() ? "LAN: On" : "LAN: Off");
+    setLabel(lv_obj_get_child(powerButtons[4], 0), imuEnabled < 0 ? "Motion unavailable" :
+             imuEnabled ? "Motion sensor: On" : "Motion sensor: Off");
+    lv_obj_clear_flag(timeoutButton, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(batteryTestButton, LV_OBJ_FLAG_HIDDEN);
+    setLabel(lv_obj_get_child(batteryTestButton, 0), batteryTestActive ? "Stop battery test" : "Start battery test");
+    const char *caption = displayTimeoutMinutes == 5 ? "Display timeout: 5 min" :
+                          displayTimeoutMinutes == 15 ? "Display timeout: 15 min" : "Display timeout: Off";
+    setLabel(lv_obj_get_child(timeoutButton, 0), caption);
+  } else {
+    lv_obj_add_flag(timeoutButton, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(batteryTestButton, LV_OBJ_FLAG_HIDDEN);
+  }
   for (auto *obj : {vlanModeButton, vlanIdInput, vlanApplyButton}) {
     if (managementView == 4) lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
     else lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
@@ -868,15 +1505,104 @@ static void refreshManagement() {
   }
   lv_obj_set_y(managementText, 43);
   lv_obj_add_flag(vlanKeyboard, LV_OBJ_FLAG_HIDDEN);
-  char text[240];
-  if (managementView == 1) {
+  if (managementView == 7) {
+    lv_obj_add_flag(settingsButton, LV_OBJ_FLAG_HIDDEN);
+    for (auto *obj : {dnsModeButton, dnsActionButton, dnsInput}) lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    setLabel(lv_obj_get_child(dnsModeButton, 0), dnsReverse ? "IP > NAME" : "NAME > IP");
+    setLabel(lv_obj_get_child(dnsActionButton, 0), dnsResultView ? "EDIT" : "LOOKUP");
+    if (!dnsResultView) {
+      lv_obj_scroll_to_y(managementPanel, 0, LV_ANIM_OFF);
+      lv_obj_clear_flag(managementPanel, LV_OBJ_FLAG_SCROLLABLE);
+      lv_obj_clear_flag(dnsKeyboard, LV_OBJ_FLAG_HIDDEN);
+      const char *input = dnsDraft[dnsReverse];
+      const size_t length = strlen(input);
+      setLabel(dnsInput, length ? input + (length > 32 ? length - 32 : 0) :
+                               dnsReverse ? "IPv4 address" : "Hostname");
+      lv_obj_set_y(managementText, 55);
+      setLabel(managementText, dnsError ? dnsError : "");
+    } else {
+      lv_obj_add_flag(dnsKeyboard, LV_OBJ_FLAG_HIDDEN);
+      lv_obj_add_flag(managementPanel, LV_OBJ_FLAG_SCROLLABLE);
+      const auto &result = dnsLookup();
+      const auto &r = result.resolver;
+      setLabel(dnsInput, result.target);
+      lv_obj_set_y(managementText, 59);
+      char summary[380];
+      snprintf(summary, sizeof(summary), "%s\nDNS server: %u.%u.%u.%u",
+               dnsStatus(result.state), r[0], r[1], r[2], r[3]);
+      if (result.state == DnsState::Answer && result.name[0]) {
+        strlcat(summary, "\n", sizeof(summary));
+        strlcat(summary, result.name, sizeof(summary));
+      }
+      if (result.state == DnsState::Answer) {
+        for (uint8_t i = 0; i < result.addressCount; ++i) {
+          const auto &ip = result.addresses[i];
+          char line[20];
+          snprintf(line, sizeof(line), "\n%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+          strlcat(summary, line, sizeof(summary));
+        }
+      }
+      setLabel(managementText, summary);
+    }
+    return;
+  }
+  if (managementView == 5) {
+    lv_obj_add_flag(settingsButton, LV_OBJ_FLAG_HIDDEN);
+    setLabel(managementText, "");
+    return;
+  }
+  char text[1150];
+  if (managementView == 8) {
+    lv_obj_add_flag(settingsButton, LV_OBJ_FLAG_HIDDEN);
+    const auto &trace = traceResult();
+    const bool active = trace.state == TraceState::Running;
+    setLabel(lv_obj_get_child(traceButton, 0), active ? "STOP" : "START");
+    const uint8_t *ip = trace.state == TraceState::Idle ? target : trace.target;
+    snprintf(text, sizeof(text), "Target: %u.%u.%u.%u\n%s",
+             ip[0], ip[1], ip[2], ip[3], traceError ? traceError : traceStatus(trace.state));
+    if (trace.state == TraceState::Idle && !traceError) {
+      strlcat(text, "\nSet target in PING.", sizeof(text));
+    } else if (!active && memcmp(target, ip, 4)) {
+      char next[32];
+      snprintf(next, sizeof(next), "\nNext: %u.%u.%u.%u", target[0], target[1], target[2], target[3]);
+      strlcat(text, next, sizeof(text));
+    }
+    for (uint8_t i = 0; i < trace.count; ++i) {
+      const auto &hop = trace.hops[i];
+      char row[36];
+      if (hop.timeout) snprintf(row, sizeof(row), "\n%02u   Timeout", i + 1);
+      else snprintf(row, sizeof(row), "\n%02u   %u.%u.%u.%u   %u ms", i + 1,
+                    hop.ip[0], hop.ip[1], hop.ip[2], hop.ip[3], hop.ms);
+      strlcat(text, row, sizeof(text));
+    }
+  } else if (managementView == 6) {
+    lv_obj_add_flag(settingsButton, LV_OBJ_FLAG_HIDDEN);
+    setLabel(lv_obj_get_child(switchButton, 0), lldpListening() ? "STOP" : "DETECT");
+    const auto &net = networkState();
+    const auto &neighbor = lldpNeighbor();
+    char vlan[24], ip[40] = "", pvid[20] = "";
+    if (savedVlan) snprintf(vlan, sizeof(vlan), "Tagged VLAN %u", savedVlan);
+    else strlcpy(vlan, "Untagged", sizeof(vlan));
+    if (neighbor.managementIp[0]) {
+      const auto &m = neighbor.managementIp;
+      snprintf(ip, sizeof(ip), "\nManagement IP: %u.%u.%u.%u", m[0], m[1], m[2], m[3]);
+    }
+    if (neighbor.pvid) snprintf(pvid, sizeof(pvid), "\nPVID: %u", neighbor.pvid);
+    snprintf(text, sizeof(text), "Link %s%s  /  %s\nLLDP: %s%s%s%s%s%s%s%s%s",
+             net.link ? (net.speed100 ? "UP 100M " : "UP 10M ") : "DOWN",
+             net.link ? (net.fullDuplex ? "Full" : "Half") : "", vlan, lldpStatus(),
+             neighbor.valid ? "\n\nSwitch: " : "",
+             neighbor.valid ? (neighbor.name[0] ? neighbor.name : "Name not advertised") : "",
+             neighbor.valid ? "\nPort ID: " : "", neighbor.portId,
+             neighbor.portDescription[0] ? "\nPort description: " : "", neighbor.portDescription, ip, pvid);
+  } else if (managementView == 1) {
     if (!managementStarted) lv_obj_add_state(settingsButton, LV_STATE_DISABLED);
     lv_obj_clear_flag(settingsButton, LV_OBJ_FLAG_HIDDEN);
     setLabel(lv_obj_get_child(settingsButton, 0), state.apOn ? "STOP SETUP AP" : "START SETUP AP");
-    snprintf(text, sizeof(text), "SSID %s: %s\nStation IP: %s\nSetup AP: %s%s",
+    snprintf(text, sizeof(text), "SSID %s: %s\nStation IP: %s\nSaved networks: %u\nSetup AP: %s",
              state.connected ? "UP" : "DOWN", state.network[0] ? state.network : "-",
-             state.connected ? state.wifiIp : "-",
-             state.apOn ? state.hotspot : "off", state.apOn ? "\nSee WEB for password and URL." : "");
+             state.connected ? state.wifiIp : "-", state.savedWifi,
+             state.apOn ? state.hotspot : "off");
   } else {
     lv_obj_add_flag(settingsButton, LV_OBJ_FLAG_HIDDEN);
     if (managementView == 2) {
@@ -889,17 +1615,49 @@ static void refreshManagement() {
         snprintf(text, sizeof(text), "Open WI-FI to start the setup hotspot.");
       }
     } else {
-      static char battery[20] = "Unavailable";
-      static char temperature[20] = "Unavailable";
-      if (isfinite(batteryVoltage)) snprintf(battery, sizeof(battery), "%.2f V", static_cast<double>(batteryVoltage));
+      const auto &net = networkState();
+      const auto &ip = net.address.ip;
+      const auto &mask = net.address.mask;
+      const auto &gw = net.address.gateway;
+      char macText[18], temps[100], humidity[24], battery[32], vlan[24], sd[48];
+      ethernetMac(macText);
+      if (sdMounted) snprintf(sd, sizeof(sd), "Mounted / %lu MiB", static_cast<unsigned long>(sdCapacityMiB));
+      else strlcpy(sd, "Unavailable (mount failed)", sizeof(sd));
+      if (isfinite(ambientTemperature)) {
+        snprintf(temps, sizeof(temps), "Internal temp: %.1f C\nExternal temp (est.): %.1f C",
+                 ambientTemperature, ambientTemperature + externalTemperatureOffset);
+      } else strlcpy(temps, "Temperature: Unavailable", sizeof(temps));
+      if (isfinite(internalHumidity)) snprintf(humidity, sizeof(humidity), "%.1f %% RH", internalHumidity);
+      else strlcpy(humidity, "Unavailable", sizeof(humidity));
+      if (isfinite(batteryVoltage)) snprintf(battery, sizeof(battery), "%.3f V / %d%%", batteryVoltage, batteryPercent());
       else strlcpy(battery, "Unavailable", sizeof(battery));
-      if (isfinite(ambientTemperature)) snprintf(temperature, sizeof(temperature), "%.1f C", static_cast<double>(ambientTemperature));
-      else strlcpy(temperature, "Unavailable", sizeof(temperature));
-      char wifi[45];
-      if (state.connected) snprintf(wifi, sizeof(wifi), "%d dBm / CH %u", state.rssi, state.channel);
-      else strlcpy(wifi, "Station down", sizeof(wifi));
-      snprintf(text, sizeof(text), "Firmware %s\nBattery: %s\nAmbient: %s\nWi-Fi: %s",
-               firmwareVersion, battery, temperature, wifi);
+      if (savedVlan) snprintf(vlan, sizeof(vlan), "Tagged VLAN %u", savedVlan);
+      else strlcpy(vlan, "Untagged", sizeof(vlan));
+      char cpu[20];
+      if (systemMetrics.cpuPercent < 0) strlcpy(cpu, "Measuring", sizeof(cpu));
+      else snprintf(cpu, sizeof(cpu), "%d%%", systemMetrics.cpuPercent);
+      snprintf(text, sizeof(text),
+               "CPU: %s\nFree internal RAM: %lu KiB (min %lu)\nFree PSRAM: %lu KiB\n\n"
+               "FW %s / ESP32-C5 / W5500\nBattery: %s\nSD: %s\nBattery test: %s\n%s\nInternal humidity: %s\n\n"
+               "WI-FI %s / %s\nSSID: %s\nSignal: %d dBm / Channel %u\n"
+               "STA MAC: %s\nAP BSSID: %s\nWi-Fi IP: %s\nWi-Fi Mask: %s\nWi-Fi GW: %s\nSetup AP: %s\n\n"
+               "ETHERNET %s / %s / %s\nLink: %s%s\nLAN MAC: %s\n"
+               "IP: %u.%u.%u.%u\nMask: %u.%u.%u.%u\nGW: %u.%u.%u.%u\n\n"
+               "Bluetooth LE: %s\nAccelerometer / Gyro: %s\n"
+               "RTC: PCF85063A",
+               cpu, static_cast<unsigned long>(systemMetrics.ramFree / 1024),
+               static_cast<unsigned long>(systemMetrics.ramMin / 1024),
+               static_cast<unsigned long>(systemMetrics.psramFree / 1024),
+               firmwareVersion, battery, sd, batteryTestStatus[0] ? batteryTestStatus : "Idle", temps, humidity, state.connected ? "UP" : "DOWN",
+               state.connected ? wifiBand(state.channel) : "-", state.network[0] ? state.network : "-",
+               state.rssi, state.channel, state.wifiMac[0] ? state.wifiMac : "-",
+               state.bssid[0] ? state.bssid : "-", state.wifiIp[0] ? state.wifiIp : "-",
+               state.wifiMask[0] ? state.wifiMask : "-", state.wifiGateway[0] ? state.wifiGateway : "-",
+               state.apOn ? "On" : "Off", staticMode ? "Static" : "DHCP", vlan,
+               net.assigned ? "IP ready" : "No IP", net.link ? (net.speed100 ? "100 Mbps" : "10 Mbps") : "Down",
+               net.link ? (net.fullDuplex ? " Full" : " Half") : "", macText,
+               ip[0], ip[1], ip[2], ip[3], mask[0], mask[1], mask[2], mask[3], gw[0], gw[1], gw[2], gw[3],
+               bleEnabled ? "Enabled (no advertising)" : "Off", imuEnabled < 0 ? "Unavailable" : imuEnabled ? "On" : "Off");
     }
   }
   setLabel(managementText, text);
@@ -936,6 +1694,20 @@ static void refreshScreen() {
           : (net.fullDuplex ? "UP 10M Full" : "UP 10M Half");
   snprintf(line, sizeof(line), "Link %s", link);
   setLabel(linkLine, line);
+  char clock[6];
+  StatusClock::format(clock);
+  setLabel(clockLabel, clock);
+  const int percent = batteryPercent();
+  if (percent >= 0) snprintf(line, sizeof(line), "Batt: %d%%", percent);
+  else strlcpy(line, "Batt: --%", sizeof(line));
+  setLabel(batteryLabel, line);
+  ManagementState radio{};
+  const bool connected = managementStarted && managementState(radio) && radio.connected;
+  StatusClock::service(connected);
+  // RSSI quality scale maps -100 dBm to 0% and -50 dBm to 100%.
+  if (connected) snprintf(line, sizeof(line), "WiFi: %d%%", constrain(2 * (radio.rssi + 100), 0, 100));
+  else strlcpy(line, "WiFi: Off", sizeof(line));
+  setLabel(wifiLabel, line);
   snprintf(line, sizeof(line), "Mask %u.%u.%u.%u   GW %u.%u.%u.%u",
            m[0], m[1], m[2], m[3], g[0], g[1], g[2], g[3]);
   setLabel(statusLine, line);
@@ -950,11 +1722,21 @@ static void refreshScreen() {
   static int previousFooterLayout = -1;
   if (previousFooterLayout != pingFooter) {
     previousFooterLayout = pingFooter;
-    lv_obj_set_width(footer[0], pingFooter ? 64 : 104);
-    lv_obj_set_x(footer[2], pingFooter ? 170 : 106);
-    lv_obj_set_width(footer[2], pingFooter ? 74 : 104);
-    lv_obj_set_x(footer[3], pingFooter ? 246 : 212);
-    lv_obj_set_width(footer[3], pingFooter ? 69 : 103);
+    lv_obj_set_width(footer[0], pingFooter ? 39 : 43);
+    lv_obj_set_x(footer[1], 41);
+    lv_obj_set_width(footer[1], 66);
+    lv_obj_set_x(footer[2], pingFooter ? 109 : 45);
+    lv_obj_set_width(footer[2], pingFooter ? 44 : 83);
+    lv_obj_set_x(footer[3], pingFooter ? 155 : 130);
+    lv_obj_set_width(footer[3], pingFooter ? 50 : 54);
+    for (auto *tab : {dnsTab, traceTab}) {
+      if (pingFooter) lv_obj_clear_flag(tab, LV_OBJ_FLAG_HIDDEN);
+      else lv_obj_add_flag(tab, LV_OBJ_FLAG_HIDDEN);
+    }
+    for (auto *tab : {vlanTab, switchTab}) {
+      if (pingFooter) lv_obj_add_flag(tab, LV_OBJ_FLAG_HIDDEN);
+      else lv_obj_clear_flag(tab, LV_OBJ_FLAG_HIDDEN);
+    }
   }
   setLabel(lv_obj_get_child(footer[1], 0), viewingPorts ? "BACK" : running || viewingArp ? "CANCEL" : "START");
   setLabel(lv_obj_get_child(footer[2], 0), field == PingTarget ? "ARP" : editingStatic ? "DHCP OFF" : "DHCP ON");
@@ -963,15 +1745,23 @@ static void refreshScreen() {
   lv_obj_set_style_bg_color(footer[0], lv_color_hex(field != PingTarget ? selected : control), 0);
   for (uint8_t i = 1; i < 5; ++i) {
     lv_obj_set_style_text_color(lv_obj_get_child(settingsTabs[i], 0),
-                                lv_color_hex(managementView == i ? accent : 0xF1F5F9), 0);
+                                lv_color_hex(managementView == (i == 4 ? 5 : i) ? accent : 0xF1F5F9), 0);
   }
+  lv_obj_set_style_text_color(lv_obj_get_child(vlanTab, 0),
+                              lv_color_hex(managementView == 4 ? accent : 0xF1F5F9), 0);
+  lv_obj_set_style_text_color(lv_obj_get_child(switchTab, 0),
+                              lv_color_hex(managementView == 6 ? accent : 0xF1F5F9), 0);
+  lv_obj_set_style_text_color(lv_obj_get_child(dnsTab, 0),
+                              lv_color_hex(managementView == 7 ? accent : 0xF1F5F9), 0);
+  lv_obj_set_style_text_color(lv_obj_get_child(traceTab, 0),
+                              lv_color_hex(managementView == 8 ? accent : 0xF1F5F9), 0);
   lv_obj_set_style_text_color(lv_obj_get_child(footer[0], 0),
                               lv_color_hex(!managementView && field != PingTarget ? accent : 0xF1F5F9), 0);
   lv_obj_set_style_text_color(lv_obj_get_child(footer[2], 0),
                               lv_color_hex(viewingArp ? accent : 0xF1F5F9), 0);
   lv_obj_set_style_text_color(lv_obj_get_child(footer[3], 0),
                               lv_color_hex(!managementView && field == PingTarget && !viewingArp ? accent : 0xF1F5F9), 0);
-  if (running || viewingArp || viewingPorts) {
+  if (batteryTestActive || running || viewingArp || viewingPorts) {
     lv_obj_clear_flag(footerStrip, LV_OBJ_FLAG_SCROLLABLE);
   } else {
     lv_obj_add_flag(footerStrip, LV_OBJ_FLAG_SCROLLABLE);
@@ -1039,6 +1829,17 @@ static void setupDisplay()
   }
 
   Board_SetBacklight(0);
+  pinMode(EXAMPLE_PIN_NUM_LCD_CS, OUTPUT);
+  digitalWrite(EXAMPLE_PIN_NUM_LCD_CS, HIGH);
+  pinMode(EXAMPLE_PIN_NUM_SD_CS, OUTPUT);
+  digitalWrite(EXAMPLE_PIN_NUM_SD_CS, HIGH);
+  // Use the LCD library's SPI instance so each device owns its own transaction and CS.
+  if (LCDspi.begin(EXAMPLE_PIN_NUM_SCLK, 8, EXAMPLE_PIN_NUM_MOSI, EXAMPLE_PIN_NUM_LCD_CS)) {
+    sdMounted = SD.begin(EXAMPLE_PIN_NUM_SD_CS, LCDspi, 1000000, "/sd", 2, false);
+    if (sdMounted) sdCapacityMiB = SD.cardSize() / (1024ULL * 1024ULL);
+  }
+  Serial.printf("SD: %s (%lu MiB)\n", sdMounted ? "mounted" : "mount failed",
+                static_cast<unsigned long>(sdCapacityMiB));
   LCD_Init();
   touch_ready = TOUCH2_Init();
 
@@ -1075,17 +1876,31 @@ static void setupDisplay()
   createEditor();
   lv_refr_now(NULL);
   Backlight_Init();
+  lastTouchAt = millis();
   Serial.println("LVGL IP editor started");
 }
 
 static void serviceDisplay()
 {
   static uint32_t previous = millis();
-  const uint32_t now = millis();
-  lv_tick_inc(now - previous);
-  previous = now;
+  const uint32_t tick = millis();
+  lv_tick_inc(tick - previous);
+  previous = tick;
   lv_timer_handler();
+  // The input callback can update lastTouchAt during lv_timer_handler().
+  const uint32_t now = millis();
+  if (wakeRequested) {
+    if (Board_SetBacklight(100)) {
+      displayDark = false;
+      wakeRequested = false;
+      lastTouchAt = millis();
+    }
+  } else if (!displayDark && !fingerDown && !wakeTouch && displayTimeoutMinutes &&
+             now - lastTouchAt >= displayTimeoutMinutes * 60000UL) {
+    displayDark = Board_SetBacklight(0);
+  }
   if (swipePage >= 0) {
+    if (swipeFooter && swipePage == 1 && managementView == 6) closeManagement();
     auto *strip = swipeFooter ? footerStrip : addressStrip;
     lv_obj_scroll_to_x(strip, 320 * swipePage, LV_ANIM_ON);
     swipePage = -1;
@@ -1101,6 +1916,8 @@ static void serviceDisplay()
 
 void setup() {
   setupDisplay();
+  StatusClock::begin();
+  setMotionSensor(false);
   setupTouchSound();
   setupNetwork();
   applyNetwork(staticMode, saved, savedVlan);
@@ -1108,6 +1925,32 @@ void setup() {
 }
 
 static const char *applyDiagnosticRequest(const DiagnosticRequest &request) {
+  if (request.action == DiagnosticAction::StopTrace) {
+    stopTrace();
+    return nullptr;
+  }
+  if (request.action == DiagnosticAction::Trace) {
+    if (batteryTestActive) return "Stop the battery test first.";
+    const char *error = startTrace(request.ip);
+    if (!error) {
+      memcpy(target, request.ip, sizeof(target));
+      traceError = nullptr;
+      refreshEditor();
+    }
+    return error;
+  }
+  if (request.action == DiagnosticAction::DnsForward || request.action == DiagnosticAction::DnsReverse) {
+    if (batteryTestActive) return "Stop the battery test first.";
+    return startDnsLookup(request.action == DiagnosticAction::DnsReverse, request.dnsTarget);
+  }
+  if (request.action == DiagnosticAction::StopSwitch) {
+    stopLldp();
+    return nullptr;
+  }
+  if (request.action == DiagnosticAction::DetectSwitch) {
+    if (batteryTestActive) return "Stop the battery test first.";
+    return startLldp(true) ? nullptr : lldpStatus();
+  }
   if (request.action == DiagnosticAction::Cancel) {
     closeManagement();
     if (viewingPorts) {
@@ -1125,6 +1968,7 @@ static const char *applyDiagnosticRequest(const DiagnosticRequest &request) {
     return nullptr;
   }
   if (running || portTestRunning()) return "Stop the active diagnostic first.";
+  if (lldpListening()) return "Stop SWITCH detection first.";
   if (viewingPorts && request.action != DiagnosticAction::Ports) {
     viewingPorts = false;
     lv_obj_add_flag(portPanel, LV_OBJ_FLAG_HIDDEN);
@@ -1165,9 +2009,61 @@ static const char *applyDiagnosticRequest(const DiagnosticRequest &request) {
   return nullptr;
 }
 
+static void serviceBatteryLogExport() {
+  static File log;
+  if (Serial.available()) {
+    const int command = Serial.read();
+    if (command == 'B' && managementStarted) toggleBatteryTest();
+    if (command == 'N') toggleLan();
+    if (command == 'M') {
+      ManagementState radio{};
+      if (managementStarted && managementState(radio)) {
+        Serial.printf("Management state: %lu ms old, Wi-Fi %s, IP %s, RSSI %d dBm, channel %u, BSSID %s\n",
+                      static_cast<unsigned long>(millis() - radio.sampledAt),
+                      radio.connected ? "connected" : "disconnected", radio.wifiIp, radio.rssi, radio.channel, radio.bssid);
+      }
+      Serial.printf("System: CPU %d%%, RAM free %lu bytes, PSRAM free %lu bytes\n",
+                    systemMetrics.cpuPercent, static_cast<unsigned long>(systemMetrics.ramFree),
+                    static_cast<unsigned long>(systemMetrics.psramFree));
+    }
+    if (command == 'L' && !log) {
+      if (!sdMounted || batteryTestActive) {
+        Serial.println("BATCSV ERROR stop test and check SD");
+      } else {
+        log = SD.open("/battery-test.csv", FILE_READ);
+        if (log) Serial.println("BATCSV BEGIN");
+        else Serial.println("BATCSV ERROR no CSV file");
+      }
+    }
+  }
+  if (!log || Serial.availableForWrite() < 160) return;
+  if (!log.available()) {
+    log.close();
+    Serial.println("BATCSV END");
+    return;
+  }
+  // Encode each bounded chunk so normal diagnostic output cannot corrupt the CSV.
+  constexpr char digits[] = "0123456789abcdef";
+  uint8_t bytes[64];
+  const size_t count = log.read(bytes, sizeof(bytes));
+  char line[140] = "BATCSV ";
+  for (size_t i = 0; i < count; ++i) {
+    line[7 + 2 * i] = digits[bytes[i] >> 4];
+    line[8 + 2 * i] = digits[bytes[i] & 15];
+  }
+  line[7 + 2 * count] = '\0';
+  Serial.println(line);
+}
+
 void loop() {
   serviceDisplay();
   serviceNetwork();
+  sampleSystemMetrics();
+  serviceBatteryLogExport();
+  if (batteryTestActive && millis() - batteryTestLast >= 60000UL) {
+    batteryTestLast = millis();
+    if (!logBatteryTestSample()) stopBatteryTest("SD write failed");
+  }
   serviceManagement();
   DiagnosticRequest request;
   const bool webAction = managementStarted && readDiagnosticRequest(request);
@@ -1187,14 +2083,31 @@ void loop() {
           float value;
           uint16_t raw;
           batteryVoltage = Board_ReadBatteryVoltage(value, raw) && value >= 2.0f ? value : NAN;
-          ambientTemperature = readAmbientTemperature(value) ? value : NAN;
+          batterySampleMs = millis();
+          if (isfinite(batteryVoltage)) {
+            filteredVoltage = isfinite(filteredVoltage) ? 0.8f * filteredVoltage + 0.2f * batteryVoltage : batteryVoltage;
+          }
+          if (temperatureEnabled) readInternalClimate(ambientTemperature, internalHumidity);
           sampled = millis();
         }
         diagnostic.discovery = arpStats();
         diagnostic.ping = pingStats();
         diagnostic.pingRunning = running;
+        diagnostic.system = systemMetrics;
+        diagnostic.neighbor = lldpNeighbor();
+        diagnostic.neighborStatus = lldpStatus();
+        diagnostic.switchListening = lldpListening();
+        diagnostic.link = net.link;
+        diagnostic.speed100 = net.speed100;
+        diagnostic.fullDuplex = net.fullDuplex;
+        diagnostic.vlan = savedVlan;
+        diagnostic.dns = dnsLookup();
+        diagnostic.trace = traceResult();
         diagnostic.battery = batteryVoltage;
+        diagnostic.batteryPercent = batteryPercent();
+        diagnostic.batterySampleMs = batterySampleMs;
         diagnostic.ambient = ambientTemperature;
+        diagnostic.humidity = internalHumidity;
         memcpy(diagnostic.target, target, 4);
         for (uint16_t i = 0; i < diagnostic.discovery.count; ++i) diagnostic.arp[i] = arpEntry(i);
         diagnostic.showPorts = viewingPorts;
