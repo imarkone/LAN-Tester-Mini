@@ -251,6 +251,22 @@ static void setLabel(lv_obj_t *obj, const char *text) {
   if (strcmp(lv_label_get_text(obj), text)) lv_label_set_text(obj, text);
 }
 
+static void setFlag(lv_obj_t *obj, lv_obj_flag_t flag, bool enabled) {
+  if (lv_obj_has_flag(obj, flag) == enabled) return;
+  if (enabled) lv_obj_add_flag(obj, flag);
+  else lv_obj_clear_flag(obj, flag);
+}
+
+static void setButtonColor(lv_obj_t *button, lv_color_t color) {
+  if (lv_obj_get_style_bg_color(button, 0).full != color.full) lv_obj_set_style_bg_color(button, color, 0);
+}
+
+static void setTabAccent(lv_obj_t *button, bool active) {
+  auto *label = lv_obj_get_child(button, 0);
+  const auto color = lv_color_hex(active ? accent : 0xF1F5F9);
+  if (lv_obj_get_style_text_color(label, 0).full != color.full) lv_obj_set_style_text_color(label, color, 0);
+}
+
 static lv_obj_t *makeLabel(lv_obj_t *parent, const char *text, int x, int y,
                            const lv_font_t *font, uint32_t color = 0xF1F5F9) {
   lv_obj_t *obj = lv_label_create(parent);
@@ -288,13 +304,8 @@ static uint8_t *editedValue(Field entry) {
 static void refreshEditor() {
   static const char *names[] = {"IP", "MASK", "GW", "TARGET"};
   setLabel(fieldLabel, field == BoardIP && editingStatic ? "STATIC" : names[field]);
-  if (field == PingTarget) {
-    lv_obj_add_flag(addressStrip, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(pingAddress, LV_OBJ_FLAG_HIDDEN);
-  } else {
-    lv_obj_clear_flag(addressStrip, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(pingAddress, LV_OBJ_FLAG_HIDDEN);
-  }
+  setFlag(addressStrip, LV_OBJ_FLAG_HIDDEN, field == PingTarget);
+  setFlag(pingAddress, LV_OBJ_FLAG_HIDDEN, field != PingTarget);
   const auto &net = networkState();
   for (uint8_t entry = BoardIP; entry <= PingTarget; ++entry) {
     const uint8_t *value = editedValue(static_cast<Field>(entry));
@@ -307,7 +318,7 @@ static void refreshEditor() {
       snprintf(number, sizeof(number), "%u", value[i]);
       setLabel(lv_obj_get_child(button, 0), number);
       const auto color = lv_color_hex(!running && field == entry && i == selectedOctet ? selected : control);
-      if (lv_obj_get_style_bg_color(button, 0).full != color.full) lv_obj_set_style_bg_color(button, color, 0);
+      setButtonColor(button, color);
     }
   }
 }
@@ -1698,17 +1709,16 @@ static void refreshScreen() {
   const bool showDhcp = !managementView && field != PingTarget && !editingStatic && !viewingArp;
   const bool showKeys = !running && !viewingArp && (field == PingTarget || editingStatic);
   for (auto *keypad : {presets, digits}) {
-    if (showKeys) lv_obj_clear_flag(keypad, LV_OBJ_FLAG_HIDDEN);
-    else lv_obj_add_flag(keypad, LV_OBJ_FLAG_HIDDEN);
+    setFlag(keypad, LV_OBJ_FLAG_HIDDEN, !showKeys);
   }
+  setFlag(dhcpPanel, LV_OBJ_FLAG_HIDDEN, !showDhcp);
   if (showDhcp) {
-    lv_obj_clear_flag(dhcpPanel, LV_OBJ_FLAG_HIDDEN);
     const char *lease = net.assigned ? "Lease received" : !net.link ? "No link" :
                         strcmp(net.status, "DHCP: no lease") == 0 ? "No lease" : "Waiting for lease";
     if (savedVlan) snprintf(line, sizeof(line), "DHCP / VLAN %u  -  %s", savedVlan, lease);
     else snprintf(line, sizeof(line), "DHCP  -  %s", lease);
     setLabel(dhcpStateLabel, line);
-  } else lv_obj_add_flag(dhcpPanel, LV_OBJ_FLAG_HIDDEN);
+  }
   if (staticApplyPending && field != PingTarget) {
     if (net.assigned || !strcmp(net.status, "VLAN interface unavailable") ||
         !strcmp(net.status, "IP write failed")) {
@@ -1741,11 +1751,9 @@ static void refreshScreen() {
   if (field != PingTarget && !editingStatic) {
     refreshEditor();
   }
-  if (!viewingArp && lv_label_get_text(message)[0]) lv_obj_add_flag(statusLine, LV_OBJ_FLAG_HIDDEN);
-  else lv_obj_clear_flag(statusLine, LV_OBJ_FLAG_HIDDEN);
+  setFlag(statusLine, LV_OBJ_FLAG_HIDDEN, !viewingArp && lv_label_get_text(message)[0]);
   const bool pingFooter = field == PingTarget || viewingArp || viewingPorts;
-  if (pingFooter) lv_obj_clear_flag(footer[1], LV_OBJ_FLAG_HIDDEN);
-  else lv_obj_add_flag(footer[1], LV_OBJ_FLAG_HIDDEN);
+  setFlag(footer[1], LV_OBJ_FLAG_HIDDEN, !pingFooter);
   static int previousFooterLayout = -1;
   if (previousFooterLayout != pingFooter) {
     previousFooterLayout = pingFooter;
@@ -1767,32 +1775,20 @@ static void refreshScreen() {
   }
   setLabel(lv_obj_get_child(footer[1], 0), viewingPorts ? "BACK" : running || viewingArp ? "CANCEL" : "START");
   setLabel(lv_obj_get_child(footer[2], 0), field == PingTarget ? "ARP" : editingStatic ? "DHCP OFF" : "DHCP ON");
-  lv_obj_set_style_bg_color(footer[3], lv_color_hex(field == PingTarget ? selected : control), 0);
-  lv_obj_set_style_bg_color(footer[2], lv_color_hex(viewingArp ? selected : control), 0);
-  lv_obj_set_style_bg_color(footer[0], lv_color_hex(field != PingTarget ? selected : control), 0);
+  setButtonColor(footer[3], lv_color_hex(field == PingTarget ? selected : control));
+  setButtonColor(footer[2], lv_color_hex(viewingArp ? selected : control));
+  setButtonColor(footer[0], lv_color_hex(field != PingTarget ? selected : control));
   for (uint8_t i = 1; i < 5; ++i) {
-    lv_obj_set_style_text_color(lv_obj_get_child(settingsTabs[i], 0),
-                                lv_color_hex(managementView == (i == 4 ? 5 : i) ? accent : 0xF1F5F9), 0);
+    setTabAccent(settingsTabs[i], managementView == (i == 4 ? 5 : i));
   }
-  lv_obj_set_style_text_color(lv_obj_get_child(vlanTab, 0),
-                              lv_color_hex(managementView == 4 ? accent : 0xF1F5F9), 0);
-  lv_obj_set_style_text_color(lv_obj_get_child(switchTab, 0),
-                              lv_color_hex(managementView == 6 ? accent : 0xF1F5F9), 0);
-  lv_obj_set_style_text_color(lv_obj_get_child(dnsTab, 0),
-                              lv_color_hex(managementView == 7 ? accent : 0xF1F5F9), 0);
-  lv_obj_set_style_text_color(lv_obj_get_child(traceTab, 0),
-                              lv_color_hex(managementView == 8 ? accent : 0xF1F5F9), 0);
-  lv_obj_set_style_text_color(lv_obj_get_child(footer[0], 0),
-                              lv_color_hex(!managementView && field != PingTarget ? accent : 0xF1F5F9), 0);
-  lv_obj_set_style_text_color(lv_obj_get_child(footer[2], 0),
-                              lv_color_hex(viewingArp ? accent : 0xF1F5F9), 0);
-  lv_obj_set_style_text_color(lv_obj_get_child(footer[3], 0),
-                              lv_color_hex(!managementView && field == PingTarget && !viewingArp ? accent : 0xF1F5F9), 0);
-  if (batteryTestActive || running || viewingArp || viewingPorts) {
-    lv_obj_clear_flag(footerStrip, LV_OBJ_FLAG_SCROLLABLE);
-  } else {
-    lv_obj_add_flag(footerStrip, LV_OBJ_FLAG_SCROLLABLE);
-  }
+  setTabAccent(vlanTab, managementView == 4);
+  setTabAccent(switchTab, managementView == 6);
+  setTabAccent(dnsTab, managementView == 7);
+  setTabAccent(traceTab, managementView == 8);
+  setTabAccent(footer[0], !managementView && field != PingTarget);
+  setTabAccent(footer[2], viewingArp);
+  setTabAccent(footer[3], !managementView && field == PingTarget && !viewingArp);
+  setFlag(footerStrip, LV_OBJ_FLAG_SCROLLABLE, !(batteryTestActive || running || viewingArp || viewingPorts));
   refreshManagement();
   if (viewingPorts) {
     static const char *states[] = {"PENDING", "TESTING", "OPEN", "CLOSED", "TIMEOUT", "ERROR"};
@@ -1849,7 +1845,7 @@ static void setupDisplay()
 #endif
   delay(1500);
   Serial.println();
-  Serial.println("ESP32-C5-Touch-LCD-2.8 LAN Tester Mini");
+  Serial.printf("ESP32-C5-Touch-LCD-2.8 LAN Tester Mini FW %s\n", firmwareVersion);
 
   if (!Board_IO_Init(Wire)) {
     Serial.println("CH32V003 IO expander init failed");

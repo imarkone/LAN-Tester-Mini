@@ -69,6 +69,8 @@ arduino-cli compile --fqbn esp32:esp32:esp32c5:CDCOnBoot=cdc,PartitionScheme=no_
 
 ### LVGL PSRAM beta
 
+The device and web INFO pages show firmware version `0.3.4-beta`. During hands-on testing, both swipe rows responded to a single gesture, and PING opened only after a tap. The first swipe of the bottom row hesitated briefly. Subsequent swipes felt comparable to the build with the LVGL pool in internal RAM.
+
 Build this branch with **PSRAM Enabled** (`PSRAM=enabled` in the Arduino CLI board options). The 64 KiB LVGL object and scratch pool prefers PSRAM and falls back to internal RAM. The main LCD draw buffer stays in internal RAM. Landscape rotation can pass pixels from the PSRAM scratch buffer to the Waveshare driver, which transfers them synchronously through the SPI FIFO.
 
 On USB serial at 115200 baud, check for `LVGL pool: 65536 bytes (PSRAM)` at boot. Send `M` to sample internal RAM and its largest free block. Send `U` before and after a test to collect touch polling gaps, read errors, LCD flush times, and free space inside the LVGL pool. Each `U` resets the touch and flush counters. On the display, exercise both swipe rows and tap PING. On the web, run **SWITCH → DETECT → WI-FI** and confirm that the port and saved networks appear.

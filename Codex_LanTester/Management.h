@@ -2,7 +2,7 @@
 #include "NetworkProbe.h"
 
 constexpr char webUsername[] = "foton";
-constexpr char firmwareVersion[] = "0.3.3";
+constexpr char firmwareVersion[] = "0.3.4-beta";
 constexpr uint8_t accessPasswordLength = 13;
 constexpr uint8_t wifiCapacity = 4;
 // One-point estimate from the reference thermometer in the current enclosure.
