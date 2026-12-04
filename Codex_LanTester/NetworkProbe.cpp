@@ -7,6 +7,8 @@
 #include "DnsPtr.h"
 
 #include <Arduino.h>
+#include <esp_heap_caps.h>
+#include <esp_memory_utils.h>
 #include <lwip/sockets.h>
 #include <string.h>
 
@@ -259,6 +261,9 @@ static bool ethernetEnabled = true;
 static uint8_t awakePhyMode;
 static constexpr uint16_t phyConfig = 0x002e;
 static constexpr uint8_t phyPowerDown = 0x70;
+static ArpEntry *neighbors;
+static constexpr size_t lldpPayloadCapacity = 1504;
+static uint8_t *lldpPayload;
 
 bool lanEnabled() { return ethernetEnabled; }
 
@@ -299,6 +304,16 @@ void ethernetMac(char (&text)[18]) {
 }
 
 void setupNetwork() {
+  const size_t arpBytes = arpCapacity * sizeof(ArpEntry);
+  neighbors = static_cast<ArpEntry *>(heap_caps_malloc_prefer(
+      arpBytes, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  lldpPayload = static_cast<uint8_t *>(heap_caps_malloc_prefer(
+      lldpPayloadCapacity, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  Serial.printf("ARP table: %u bytes (%s); LLDP buffer: %u bytes (%s)\n",
+                unsigned(arpBytes), !neighbors ? "unavailable" :
+                    esp_ptr_external_ram(neighbors) ? "PSRAM" : "internal RAM",
+                unsigned(lldpPayloadCapacity), !lldpPayload ? "unavailable" :
+                    esp_ptr_external_ram(lldpPayload) ? "PSRAM" : "internal RAM");
   digitalWrite(PIN_CS, HIGH); pinMode(PIN_CS, OUTPUT);
   digitalWrite(PIN_SCK, LOW); pinMode(PIN_SCK, OUTPUT);
   digitalWrite(PIN_MOSI, LOW); pinMode(PIN_MOSI, OUTPUT);
@@ -773,7 +788,6 @@ static void serviceTaggedPing() {
   }
 }
 
-static ArpEntry neighbors[arpCapacity];
 static uint32_t arpFirst, arpLast, arpOwn, arpAt;
 static uint64_t arpNext;
 static bool arpSending;
@@ -785,6 +799,7 @@ static uint32_t ipv4Number(const uint8_t *ip) {
 }
 
 bool startArp() {
+  if (!neighbors) return false;
   if (lldpActive || lookup.state == DnsState::Pending || trace.state == TraceState::Running) return false;
   if (!net.assigned || !net.link || pingRunning || arp.scanning || testingPorts ||
       dhcpState != DhcpState::Idle) return false;
@@ -1284,8 +1299,8 @@ static void copyLldpText(char (&out)[64], const uint8_t *input, size_t length) {
 }
 
 static void receiveLldp(uint16_t ptr, uint16_t length) {
-  static uint8_t payload[1504];
-  if (length > sizeof(payload)) return;
+  const auto payload = lldpPayload;
+  if (length > lldpPayloadCapacity) return;
   chipRead(SOCK0_RX, ptr, payload, length);
   LldpNeighbor found{};
   uint16_t ttl = 0;
@@ -1357,6 +1372,10 @@ static bool inspectLldp(uint16_t ptr, uint16_t length, const uint8_t (&header)[1
 bool lldpListening() { return lldpActive; }
 
 bool startLldp(bool stopAfterResult) {
+  if (!lldpPayload) {
+    lldpStoppedStatus = "Not enough memory";
+    return false;
+  }
   if (lldpActive) {
     if (stopAfterResult) lldpStopAfterResult = true;
     return true;
@@ -1475,9 +1494,9 @@ static void serviceVlan() {
     if (vlanArpTx) Serial.printf("VLAN %u ARP TX %s\n", vlanId, irq & 0x10 ? "SEND_OK" : "failed");
     vlanSending = false;
   }
-  static uint8_t frame[1518];
   uint16_t length;
-  if (!peekTaggedFrame(frame, length)) return;
+  auto *frame = peekTaggedFrame(length);
+  if (!frame) return;
   const uint16_t txLength = max<uint16_t>(length + 4, 64);
   if (stable16(SN_TX_FSR) < txLength) return;
   vlanArpTx = logVlanArp("TX", frame, length);

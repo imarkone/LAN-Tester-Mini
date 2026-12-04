@@ -7,7 +7,7 @@ void stopTaggedInterface();
 void updateTaggedLink(bool link);
 bool taggedAddress(NetworkConfig &config);
 bool queueTaggedFrame(const uint8_t *frame, size_t length);
-bool peekTaggedFrame(uint8_t *frame, uint16_t &length);
+uint8_t *peekTaggedFrame(uint16_t &length);
 void popTaggedFrame();
 void inputTaggedFrame(uint8_t *frame, size_t length);
 int openTaggedSocket(int type, int protocol);

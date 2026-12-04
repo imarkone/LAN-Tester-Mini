@@ -3,22 +3,27 @@
 #include <Arduino.h>
 #include <esp_event.h>
 #include <esp_heap_caps.h>
+#include <esp_memory_utils.h>
 #include <esp_netif.h>
 #include <lwip/sockets.h>
 #include <fcntl.h>
 
+static constexpr size_t maxUntaggedFrameSize = 1514;
+
 struct Frame {
   uint16_t length;
-  uint8_t bytes[1514];
+  uint8_t bytes[maxUntaggedFrameSize + 4];
 };
 
 static QueueHandle_t outgoing;
 static StaticQueue_t outgoingControl;
+// Used only by the network loop. Producers copy their own frames into the queue.
+static Frame *transmitFrame;
 static esp_netif_t *interface;
 static bool linkUp;
 
 bool queueTaggedFrame(const uint8_t *buffer, size_t length) {
-  if (!outgoing || length < 14 || length > sizeof(Frame::bytes)) return false;
+  if (!outgoing || length < 14 || length > maxUntaggedFrameSize) return false;
   // Queue storage owns the frame after this callback returns.
   Frame frame{};
   frame.length = length;
@@ -34,6 +39,13 @@ static void freeFrame(void *, void *buffer) { free(buffer); }
 
 bool startTaggedInterface(const NetworkConfig &config, bool useStatic, const uint8_t *mac) {
   stopTaggedInterface();
+  if (!transmitFrame) {
+    transmitFrame = static_cast<Frame *>(heap_caps_malloc_prefer(
+        sizeof(Frame), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (!transmitFrame) return false;
+    Serial.printf("VLAN TX buffer: %u bytes (%s)\n", unsigned(sizeof(Frame)),
+                  esp_ptr_external_ram(transmitFrame) ? "PSRAM" : "internal RAM");
+  }
   if (!outgoing) {
     constexpr uint8_t depth = 4;
     auto *storage = static_cast<uint8_t *>(heap_caps_malloc(depth * sizeof(Frame), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -102,17 +114,14 @@ bool taggedAddress(NetworkConfig &config) {
   return true;
 }
 
-bool peekTaggedFrame(uint8_t *buffer, uint16_t &length) {
-  static Frame frame;
-  if (!outgoing || xQueuePeek(outgoing, &frame, 0) != pdTRUE) return false;
-  memcpy(buffer, frame.bytes, frame.length);
-  length = frame.length;
-  return true;
+uint8_t *peekTaggedFrame(uint16_t &length) {
+  if (!outgoing || xQueuePeek(outgoing, transmitFrame, 0) != pdTRUE) return nullptr;
+  length = transmitFrame->length;
+  return transmitFrame->bytes;
 }
 
 void popTaggedFrame() {
-  static Frame discarded;
-  xQueueReceive(outgoing, &discarded, 0);
+  xQueueReceive(outgoing, transmitFrame, 0);
 }
 
 void inputTaggedFrame(uint8_t *frame, size_t length) {
