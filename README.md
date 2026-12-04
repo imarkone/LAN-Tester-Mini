@@ -1,5 +1,7 @@
 # LAN Tester Mini
 
+[NVS encryption beta build and new-board test procedure](docs/nvs-encryption-beta.md)
+
 **A pocket Ethernet tester built from two off-the-shelf boards: a Waveshare ESP32-C5-Touch-LCD-2.8 and a W5500 Ethernet module.** Plug them together with jumper leads and mount them in the [3D-printed case](hardware/case/README.md). No electronics soldering required. Choose the C5 kit with the included 3.7 V battery for portable use.
 
 <p align="center">

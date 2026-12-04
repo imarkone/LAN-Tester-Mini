@@ -1,7 +1,7 @@
 #include "Management.h"
+#include "SecureManagementStorage.h"
 #include <SD.h>
 #include <Arduino.h>
-#include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
 #include <esp_heap_caps.h>
@@ -67,10 +67,8 @@ class ManagementServer : public WebServer {
   uint32_t challengeAt = 0, responseStarted = 0;
 };
 static ManagementServer server(80);
-static Preferences preferences;
 static bool storageReady, apOn;
 static char deviceKey[accessPasswordLength + 1], csrf[25], hotspot[24];
-static constexpr char passwordKey[] = "access-key-v3";
 
 struct Credentials {
   char ssid[33], password[64];
@@ -81,7 +79,6 @@ struct WifiSaveRequest {
   uint32_t request;
   bool connectSaved;
 };
-static constexpr char profilesKey[] = "wifi-profiles";
 static Credentials profiles[wifiCapacity];
 static int8_t connectingProfile = -1;
 static uint8_t nextProfile;
@@ -111,7 +108,7 @@ static uint8_t savedWifiCount() {
 static bool storeWifiProfile(uint8_t slot, const Credentials &value) {
   const Credentials previous = profiles[slot];
   profiles[slot] = value;
-  if (storageReady && preferences.putBytes(profilesKey, profiles, sizeof(profiles)) == sizeof(profiles)) return true;
+  if (storageReady && SecureManagementStorage::writeProfiles(profiles, sizeof(profiles))) return true;
   profiles[slot] = previous;
   return false;
 }
@@ -181,7 +178,9 @@ static bool prepareRadio(wifi_mode_t mode) {
   }
   if (!deviceKey[0]) {
     generatePassword();
-    if (storageReady) preferences.putString(passwordKey, deviceKey);
+    if (storageReady && !SecureManagementStorage::writeAccessKey(deviceKey)) {
+      Serial.println("Secure NVS: management password could not be saved");
+    }
   }
   if (!csrf[0]) generateCsrfToken(csrf);
   return true;
@@ -1048,18 +1047,11 @@ static void managementTask(void *) {
                     WiFi.STA.disconnectReasonName(reason));
     }
   });
-  storageReady = preferences.begin("ltt-management", false);
+  storageReady = SecureManagementStorage::begin();
   if (storageReady) {
-    if (preferences.isKey(passwordKey)) preferences.getString(passwordKey, deviceKey, sizeof(deviceKey));
-    if (strlen(deviceKey) != accessPasswordLength) deviceKey[0] = 0;
-    bool profilesStored = false;
-    if (preferences.getBytesLength(profilesKey) == sizeof(profiles)) {
-      profilesStored = preferences.getBytes(profilesKey, profiles, sizeof(profiles)) == sizeof(profiles);
-    } else if (preferences.getBytesLength("station") == sizeof(Credentials) &&
-               preferences.getBytes("station", &profiles[0], sizeof(Credentials)) == sizeof(Credentials)) {
-      profilesStored = preferences.putBytes(profilesKey, profiles, sizeof(profiles)) == sizeof(profiles);
-    }
-    if (profilesStored && preferences.isKey("station")) preferences.remove("station");
+    if (!SecureManagementStorage::readAccessKey(deviceKey, sizeof(deviceKey)) ||
+        strlen(deviceKey) != accessPasswordLength) deviceKey[0] = 0;
+    if (!SecureManagementStorage::readProfiles(profiles, sizeof(profiles))) memset(profiles, 0, sizeof(profiles));
     for (auto &profile : profiles) profile.ssid[32] = profile.password[63] = 0;
   }
   snprintf(hotspot, sizeof(hotspot), "LAN-Tester-%04X", static_cast<unsigned>(ESP.getEfuseMac() & 0xffff));
@@ -1107,7 +1099,7 @@ static void managementTask(void *) {
       char previous[sizeof(deviceKey)];
       memcpy(previous, deviceKey, sizeof(previous));
       generatePassword();
-      if (preferences.putString(passwordKey, deviceKey) != strlen(deviceKey)) {
+      if (!SecureManagementStorage::writeAccessKey(deviceKey)) {
         memcpy(deviceKey, previous, sizeof(deviceKey));
         Serial.println("Password reset: save failed");
       } else {
