@@ -29,6 +29,14 @@ extern SPIClass LCDspi;
 #endif
 
 static constexpr int LCD_DRAW_BUF_HEIGHT = 16;
+static void *lvglPool;
+static uint32_t lastTouchPollUs, maxTouchPollGapUs, touchPollCount, touchPollErrors;
+static uint32_t flushCount, psramFlushCount, maxFlushUs;
+
+// LVGL calls this C hook when setting up its TLSF allocator.
+extern "C" void *lanTesterLvglPool(size_t size) {
+  return size == LV_MEM_SIZE ? lvglPool : nullptr;
+}
 
 static bool touch_ready = false;
 static uint8_t touchReadFailures;
@@ -79,13 +87,21 @@ static void alignRotatedArea(lv_disp_drv_t *, lv_area_t *area) {
 
 static void display_flush(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_p)
 {
+  const uint32_t start = micros();
   LCD_addWindow(area->x1, area->y1, area->x2, area->y2, (uint16_t *)&color_p->full);
   lv_disp_flush_ready(drv);
+  maxFlushUs = max(maxFlushUs, micros() - start);
+  ++flushCount;
+  if (esp_ptr_external_ram(color_p)) ++psramFlushCount;
 }
 
 static void touch_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
 {
   (void)drv;
+  const uint32_t polledAt = micros();
+  if (lastTouchPollUs) maxTouchPollGapUs = max(maxTouchPollGapUs, polledAt - lastTouchPollUs);
+  lastTouchPollUs = polledAt;
+  ++touchPollCount;
 
   uint16_t touchpad_x[CST3530_LCD_TOUCH_MAX_POINTS] = {0};
   uint16_t touchpad_y[CST3530_LCD_TOUCH_MAX_POINTS] = {0};
@@ -94,6 +110,7 @@ static void touch_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
 
   if (touch_ready) {
     if (!Touch2_Read_Data()) {
+      ++touchPollErrors;
       if (touchReadFailures < 3) ++touchReadFailures;
       if (fingerDown) {
         data->state = LV_INDEV_STATE_PR;
@@ -1853,8 +1870,6 @@ static void setupDisplay()
   LCD_Init();
   touch_ready = TOUCH2_Init();
 
-  lv_init();
-
   const uint32_t buf_pixels = LCD_WIDTH * LCD_DRAW_BUF_HEIGHT;
   draw_buf_1 = static_cast<lv_color_t *>(heap_caps_malloc(buf_pixels * sizeof(lv_color_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
   if (!draw_buf_1) {
@@ -1863,6 +1878,18 @@ static void setupDisplay()
       delay(1000);
     }
   }
+
+  lvglPool = heap_caps_malloc_prefer(LV_MEM_SIZE, 2,
+                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                                     MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!lvglPool) {
+    Serial.println("LVGL pool allocation failed");
+    while (true) delay(1000);
+  }
+  Serial.printf("LVGL pool: %u bytes (%s); LCD draw buffer: %lu bytes (internal RAM)\n",
+                unsigned(LV_MEM_SIZE), esp_ptr_external_ram(lvglPool) ? "PSRAM" : "internal RAM",
+                static_cast<unsigned long>(buf_pixels * sizeof(lv_color_t)));
+  lv_init();
 
   lv_disp_draw_buf_init(&draw_buf, draw_buf_1, nullptr, buf_pixels);
 
@@ -2044,6 +2071,17 @@ static void serviceBatteryLogExport() {
     if (command == 'B' && managementStarted) toggleBatteryTest();
     if (command == 'N') toggleLan();
     if (command == 'W' && managementStarted) toggleSetupHotspot();
+    if (command == 'U') {
+      lv_mem_monitor_t pool{};
+      lv_mem_monitor(&pool);
+      Serial.printf("UI polls=%lu errors=%lu max_poll_gap_us=%lu flushes=%lu psram_flushes=%lu max_flush_us=%lu pool_free=%u pool_largest=%u\n",
+                    static_cast<unsigned long>(touchPollCount), static_cast<unsigned long>(touchPollErrors),
+                    static_cast<unsigned long>(maxTouchPollGapUs), static_cast<unsigned long>(flushCount),
+                    static_cast<unsigned long>(psramFlushCount), static_cast<unsigned long>(maxFlushUs),
+                    unsigned(pool.free_size), unsigned(pool.free_biggest_size));
+      touchPollCount = touchPollErrors = lastTouchPollUs = maxTouchPollGapUs = 0;
+      flushCount = psramFlushCount = maxFlushUs = 0;
+    }
     if (command == 'M') {
       ManagementState radio{};
       if (managementStarted && managementState(radio)) {

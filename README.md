@@ -67,6 +67,12 @@ For Arduino CLI, pass the path to the Waveshare library directory:
 arduino-cli compile --fqbn esp32:esp32:esp32c5:CDCOnBoot=cdc,PartitionScheme=no_fs --libraries PATH_TO_WAVESHARE_ARDUINO_LIBRARIES Codex_LanTester
 ```
 
+### LVGL PSRAM beta
+
+Build this branch with **PSRAM Enabled** (`PSRAM=enabled` in the Arduino CLI board options). The 64 KiB LVGL object and scratch pool prefers PSRAM and falls back to internal RAM. The main LCD draw buffer stays in internal RAM. Landscape rotation can pass pixels from the PSRAM scratch buffer to the Waveshare driver, which transfers them synchronously through the SPI FIFO.
+
+On USB serial at 115200 baud, check for `LVGL pool: 65536 bytes (PSRAM)` at boot. Send `M` to sample internal RAM and its largest free block. Send `U` before and after a test to collect touch polling gaps, read errors, LCD flush times, and free space inside the LVGL pool. Each `U` resets the touch and flush counters. On the display, exercise both swipe rows and tap PING. On the web, run **SWITCH → DETECT → WI-FI** and confirm that the port and saved networks appear.
+
 ## Use
 
 - On **IP**, use **DHCP ON/OFF** to switch modes. DHCP shows the current lease and a **RENEW** button. With DHCP off, swipe the large address area to edit the static IP, mask, and gateway, then use **APPLY** on the keypad. Presets advance to the next octet and **<** deletes a digit.
